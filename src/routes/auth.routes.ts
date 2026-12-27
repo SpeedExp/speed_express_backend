@@ -6,15 +6,19 @@ import { clearSessionCookie, requireAuth, setSessionCookie } from '../middleware
 import { sendSuccess } from '../common/response';
 import {
   buildSessionBundle,
+  changeUserPassword,
   forgotPassword,
+  listActiveSessions,
   loginWithGoogle,
   loginWithPassword,
   logoutAllSessions,
   logoutSession,
   registerUser,
   resetPassword,
+  revokeSingleSession,
   sendOtp,
   switchOrganization,
+  updateUserProfile,
   verifyOtpAndAct,
 } from '../services/auth.service';
 import { env } from '../config/env';
@@ -222,6 +226,57 @@ authRouter.post('/reset-password', authLimiter, validate({ body: resetSchema }),
   try {
     await resetPassword(req.body.token, req.body.password);
     sendSuccess(res, { message: 'Password reset successfully. Please sign in with your new password.' });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const updateProfileSchema = z.object({
+  name: z.string().min(2, 'Name must be at least 2 characters').max(120),
+  phone: z.string().min(10, 'Enter a valid 10-digit mobile number').max(18).optional().or(z.literal('')),
+});
+
+authRouter.patch('/profile', requireAuth, validate({ body: updateProfileSchema }), async (req, res, next) => {
+  try {
+    const bundle = await updateUserProfile(req.auth!, req.body, req);
+    sendSuccess(res, bundle);
+  } catch (err) {
+    next(err);
+  }
+});
+
+const changePasswordSchema = z.object({
+  currentPassword: z.string().optional(),
+  newPassword: z
+    .string()
+    .min(8, 'New password must be at least 8 characters')
+    .max(128)
+    .regex(/[A-Z]/, 'Include at least one uppercase letter')
+    .regex(/[0-9]/, 'Include at least one number'),
+});
+
+authRouter.post('/change-password', requireAuth, validate({ body: changePasswordSchema }), async (req, res, next) => {
+  try {
+    await changeUserPassword(req.auth!, req.body.currentPassword, req.body.newPassword, req);
+    sendSuccess(res, { message: 'Password updated. Other active sessions have been signed out.' });
+  } catch (err) {
+    next(err);
+  }
+});
+
+authRouter.get('/sessions', requireAuth, async (req, res, next) => {
+  try {
+    const items = await listActiveSessions(req.auth!);
+    sendSuccess(res, { items });
+  } catch (err) {
+    next(err);
+  }
+});
+
+authRouter.delete('/sessions/:id', requireAuth, async (req, res, next) => {
+  try {
+    await revokeSingleSession(req.auth!, String(req.params.id), req);
+    sendSuccess(res, { revoked: true });
   } catch (err) {
     next(err);
   }

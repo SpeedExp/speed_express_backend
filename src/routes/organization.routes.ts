@@ -40,11 +40,34 @@ orgRouter.get('/current', requirePermission('org:read'), async (req, res, next) 
 
 const updateOrgSchema = z.object({
   name: z.string().min(2).max(140).optional(),
-  gstin: z.string().max(20).optional(),
-  pan: z.string().max(15).optional(),
-  website: z.string().max(200).optional(),
-  supportEmail: z.string().email().or(z.literal('')).optional(),
+  gstin: z
+    .string()
+    .trim()
+    .toUpperCase()
+    .regex(/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/, 'Enter a valid 15-character GSTIN')
+    .or(z.literal(''))
+    .optional(),
+  pan: z
+    .string()
+    .trim()
+    .toUpperCase()
+    .regex(/^[A-Z]{5}[0-9]{4}[A-Z]$/, 'Enter a valid 10-character PAN')
+    .or(z.literal(''))
+    .optional(),
+  website: z.string().url('Enter a valid URL starting with https://').or(z.literal('')).optional(),
+  supportEmail: z.string().email('Enter a valid support email').or(z.literal('')).optional(),
   supportPhone: z.string().max(20).optional(),
+  billing: z
+    .object({
+      legalName: z.string().max(160).optional(),
+      addressLine1: z.string().max(240).optional(),
+      city: z.string().max(80).optional(),
+      state: z.string().max(80).optional(),
+      pincode: z.string().regex(/^\d{6}$/, 'Billing pincode must be 6 digits').or(z.literal('')).optional(),
+      email: z.string().email('Enter a valid billing email').or(z.literal('')).optional(),
+      phone: z.string().max(20).optional(),
+    })
+    .optional(),
   webhookUrl: z.string().url().or(z.literal('')).optional(),
   settings: z
     .object({

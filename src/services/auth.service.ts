@@ -722,6 +722,124 @@ export async function loginWithGoogle(credential: string, req?: Request): Promis
   return { token, expiresAt, ...bundle };
 }
 
+export async function updateUserProfile(
+  auth: AuthContext,
+  input: { name: string; phone?: string },
+  req?: Request,
+) {
+  const user = await User.findById(auth.userId);
+  if (!user) throw Errors.notFound('User');
+
+  user.name = input.name.trim();
+  if (input.phone && input.phone.trim()) {
+    const normalized = normalizePhone(input.phone);
+    if (normalized !== user.phone) {
+      const taken = await User.findOne({ phone: normalized, _id: { $ne: user._id } }).lean();
+      if (taken) {
+        throw Errors.conflict('This mobile number is already registered with another account.', 'PHONE_EXISTS');
+      }
+      user.phone = normalized;
+      user.phoneVerifiedAt = null;
+    }
+  }
+  await user.save();
+
+  await recordAudit({
+    actorId: auth.userId,
+    actorEmail: auth.email,
+    organizationId: auth.organizationId,
+    action: 'user.profile.update',
+    resource: 'user',
+    resourceId: auth.userId,
+    outcome: 'success',
+    req,
+  });
+
+  return buildSessionBundle(auth.userId, auth.organizationId);
+}
+
+export async function changeUserPassword(
+  auth: AuthContext,
+  currentPassword: string | undefined,
+  newPassword: string,
+  req?: Request,
+) {
+  const user = await User.findById(auth.userId).select('+passwordHash');
+  if (!user) throw Errors.notFound('User');
+
+  if (user.passwordHash) {
+    if (!currentPassword) {
+      throw Errors.badRequest('Current password is required to change your password.');
+    }
+    const ok = await verifyPassword(user.passwordHash, currentPassword);
+    if (!ok) {
+      throw Errors.unauthorized('Current password is incorrect', 'INVALID_CURRENT_PASSWORD');
+    }
+  }
+
+  user.passwordHash = await hashPassword(newPassword);
+  if (user.authProvider === 'google') user.authProvider = 'both';
+  await user.save();
+
+  // Revoke other active sessions while keeping the current session alive
+  await Session.updateMany(
+    { userId: user._id, _id: { $ne: auth.sessionId }, revokedAt: null },
+    { $set: { revokedAt: new Date() } },
+  );
+
+  await recordAudit({
+    actorId: auth.userId,
+    actorEmail: auth.email,
+    organizationId: auth.organizationId,
+    action: 'user.password.change',
+    resource: 'user',
+    resourceId: auth.userId,
+    outcome: 'success',
+    req,
+  });
+}
+
+export async function listActiveSessions(auth: AuthContext) {
+  const sessions = await Session.find({
+    userId: auth.userId,
+    revokedAt: null,
+    expiresAt: { $gt: new Date() },
+  })
+    .sort({ lastSeenAt: -1 })
+    .select('ipAddress userAgent lastSeenAt createdAt expiresAt')
+    .lean();
+
+  return sessions.map((s) => ({
+    id: String(s._id),
+    ipAddress: s.ipAddress || 'Unknown IP',
+    userAgent: s.userAgent || 'Browser Session',
+    lastSeenAt: s.lastSeenAt,
+    createdAt: s.createdAt,
+    expiresAt: s.expiresAt,
+    isCurrent: String(s._id) === auth.sessionId,
+  }));
+}
+
+export async function revokeSingleSession(auth: AuthContext, sessionId: string, req?: Request) {
+  const session = await Session.findOneAndUpdate(
+    { _id: sessionId, userId: auth.userId, revokedAt: null },
+    { $set: { revokedAt: new Date() } },
+    { new: true },
+  );
+  if (!session) throw Errors.notFound('Session');
+
+  await recordAudit({
+    actorId: auth.userId,
+    actorEmail: auth.email,
+    organizationId: auth.organizationId,
+    action: 'auth.session.revoke',
+    resource: 'session',
+    resourceId: sessionId,
+    outcome: 'success',
+    req,
+  });
+}
+
 export async function resetPassword(rawToken: string, newPassword: string): Promise<void> {
   const tokenHash = sha256(rawToken);
   const record = await PasswordResetToken.findOne({

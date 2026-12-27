@@ -14,6 +14,15 @@ export interface IOrganization extends Document {
   website?: string;
   supportEmail?: string;
   supportPhone?: string;
+  billing: {
+    legalName?: string;
+    addressLine1?: string;
+    city?: string;
+    state?: string;
+    pincode?: string;
+    email?: string;
+    phone?: string;
+  };
   webhookUrl?: string;
   webhookSecret?: string;
   settings: {
@@ -40,6 +49,15 @@ const organizationSchema = new Schema<IOrganization>(
     website: { type: String, trim: true, default: '' },
     supportEmail: { type: String, trim: true, lowercase: true, default: '' },
     supportPhone: { type: String, trim: true, default: '' },
+    billing: {
+      legalName: { type: String, trim: true, maxlength: 160, default: '' },
+      addressLine1: { type: String, trim: true, maxlength: 240, default: '' },
+      city: { type: String, trim: true, maxlength: 80, default: '' },
+      state: { type: String, trim: true, maxlength: 80, default: '' },
+      pincode: { type: String, trim: true, default: '' },
+      email: { type: String, trim: true, lowercase: true, default: '' },
+      phone: { type: String, trim: true, default: '' },
+    },
     webhookUrl: { type: String, trim: true, default: '' },
     webhookSecret: { type: String, default: '', select: false },
     settings: {
