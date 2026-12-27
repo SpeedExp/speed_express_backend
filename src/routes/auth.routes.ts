@@ -7,6 +7,7 @@ import { sendSuccess } from '../common/response';
 import {
   buildSessionBundle,
   forgotPassword,
+  loginWithGoogle,
   loginWithPassword,
   logoutAllSessions,
   logoutSession,
@@ -48,6 +49,10 @@ const registerSchema = z.object({
 const loginSchema = z.object({
   email: z.string().email(),
   password: z.string().min(1),
+});
+
+const googleLoginSchema = z.object({
+  credential: z.string().min(20, 'Invalid Google credential'),
 });
 
 const sendOtpSchema = z.object({
@@ -104,6 +109,21 @@ authRouter.post('/register', authLimiter, validate({ body: registerSchema }), as
 authRouter.post('/login', authLimiter, validate({ body: loginSchema }), async (req, res, next) => {
   try {
     const bundle = await loginWithPassword(req.body.email, req.body.password, req);
+    setSessionCookie(res, bundle.token, bundle.expiresAt);
+    sendSuccess(res, {
+      user: bundle.user,
+      activeOrganization: bundle.activeOrganization,
+      memberships: bundle.memberships,
+      sessionToken: !env.isProduction ? bundle.token : undefined,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+authRouter.post('/google', authLimiter, validate({ body: googleLoginSchema }), async (req, res, next) => {
+  try {
+    const bundle = await loginWithGoogle(req.body.credential, req);
     setSessionCookie(res, bundle.token, bundle.expiresAt);
     sendSuccess(res, {
       user: bundle.user,

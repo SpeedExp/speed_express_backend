@@ -23,6 +23,8 @@ const envSchema = z.object({
 
   MONGODB_URI: z.string().min(1, 'MONGODB_URI is required'),
 
+  GOOGLE_CLIENT_ID: z.string().optional().default(''),
+
   REDIS_URL: z.string().optional().default('redis://127.0.0.1:6379'),
   REDIS_ENABLED: boolFromEnv(false),
 

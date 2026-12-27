@@ -23,7 +23,11 @@ export function csrfOriginCheck(req: Request, _res: Response, next: NextFunction
   }
 
   const normalizedOrigin = origin.replace(/\/+$/, '');
-  if (!env.allowedOrigins.includes(normalizedOrigin) && !env.isTest) {
+  const isLocalDevOrigin =
+    !env.isProduction &&
+    (normalizedOrigin.startsWith('http://localhost:') ||
+      normalizedOrigin.startsWith('http://127.0.0.1:'));
+  if (!env.allowedOrigins.includes(normalizedOrigin) && !isLocalDevOrigin && !env.isTest) {
     return next(Errors.forbidden('Invalid request origin', 'CSRF_ORIGIN_MISMATCH'));
   }
 

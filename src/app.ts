@@ -27,7 +27,10 @@ export function createApp() {
       origin(origin, callback) {
         if (!origin) return callback(null, true);
         const normalized = origin.replace(/\/+$/, '');
-        if (env.allowedOrigins.includes(normalized) || (!env.isProduction && normalized.startsWith('http://localhost:'))) {
+        const isLocalDev =
+          !env.isProduction &&
+          (normalized.startsWith('http://localhost:') || normalized.startsWith('http://127.0.0.1:'));
+        if (env.allowedOrigins.includes(normalized) || isLocalDev) {
           return callback(null, true);
         }
         return callback(new Error(`CORS origin not allowed: ${origin}`));

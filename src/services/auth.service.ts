@@ -1,5 +1,6 @@
 import type { Request } from 'express';
 import mongoose from 'mongoose';
+import { OAuth2Client } from 'google-auth-library';
 import { env } from '../config/env';
 import { withTransaction } from '../config/database';
 import {
@@ -114,7 +115,7 @@ export async function buildSessionBundle(
           id: String(user._id),
           name: user.name,
           email: user.email,
-          phone: user.phone,
+          phone: user.phone || '',
           isSuperAdmin: user.isSuperAdmin,
           emailVerified: Boolean(user.emailVerifiedAt),
           phoneVerified: Boolean(user.phoneVerifiedAt),
@@ -153,7 +154,7 @@ export async function buildSessionBundle(
       id: String(user._id),
       name: user.name,
       email: user.email,
-      phone: user.phone,
+      phone: user.phone || '',
       isSuperAdmin: user.isSuperAdmin,
       emailVerified: Boolean(user.emailVerifiedAt),
       phoneVerified: Boolean(user.phoneVerifiedAt),
@@ -275,6 +276,13 @@ export async function loginWithPassword(
   if (!user) {
     await verifyDummyPassword(password);
     throw Errors.unauthorized('Invalid email or password', 'INVALID_CREDENTIALS');
+  }
+
+  if (!user.passwordHash) {
+    throw Errors.unauthorized(
+      'This account was created with Google Sign-In. Please click "Continue with Google".',
+      'USE_GOOGLE_SIGNIN',
+    );
   }
 
   const valid = await verifyPassword(user.passwordHash, password);
@@ -572,6 +580,146 @@ export async function forgotPassword(emailRaw: string): Promise<{ message: strin
     message: 'If an account matches that email, a password reset link has been sent.',
     ...(devResetToken ? { devResetToken } : {}),
   };
+}
+
+let googleClient: OAuth2Client | null = null;
+function getGoogleClient(): OAuth2Client {
+  if (!googleClient) {
+    googleClient = new OAuth2Client(env.GOOGLE_CLIENT_ID || undefined);
+  }
+  return googleClient;
+}
+
+export async function loginWithGoogle(credential: string, req?: Request): Promise<SessionBundle> {
+  if (!env.GOOGLE_CLIENT_ID) {
+    throw Errors.badRequest(
+      'Google Sign-In is not configured on the server yet. Add GOOGLE_CLIENT_ID to backend .env.',
+      undefined,
+      'GOOGLE_NOT_CONFIGURED',
+    );
+  }
+
+  const client = getGoogleClient();
+  let payload;
+  try {
+    const ticket = await client.verifyIdToken({
+      idToken: credential,
+      audience: env.GOOGLE_CLIENT_ID,
+    });
+    payload = ticket.getPayload();
+  } catch {
+    throw Errors.unauthorized('Invalid or expired Google Sign-In token', 'INVALID_GOOGLE_TOKEN');
+  }
+
+  if (!payload || !payload.email || !payload.email_verified) {
+    throw Errors.unauthorized('Your Google account email must be verified to sign in', 'GOOGLE_EMAIL_UNVERIFIED');
+  }
+
+  const email = normalizeEmail(payload.email);
+  const googleId = payload.sub;
+  const displayName = (payload.name || email.split('@')[0] || 'Seller').trim().slice(0, 120);
+  const avatarUrl = payload.picture || '';
+
+  let user = await User.findOne({ $or: [{ googleId }, { email }] });
+  let activeOrgId: string;
+  let isNewUser = false;
+
+  if (!user) {
+    isNewUser = true;
+    const firstName = displayName.split(/\s+/)[0] || 'Seller';
+    const orgName = `${firstName} Express Workspace`;
+    const slug = slugify(orgName);
+
+    const created = await withTransaction(async (session) => {
+      const [newUser] = await User.create(
+        [
+          {
+            name: displayName,
+            email,
+            googleId,
+            avatarUrl,
+            authProvider: 'google',
+            emailVerifiedAt: new Date(),
+            status: 'active',
+            isSuperAdmin: false,
+            lastLoginAt: new Date(),
+          },
+        ],
+        { session },
+      );
+
+      const [newOrg] = await Organization.create(
+        [
+          {
+            name: orgName,
+            slug,
+            ownerId: newUser._id,
+            plan: 'starter',
+            status: 'active',
+            walletBalance: 0,
+          },
+        ],
+        { session },
+      );
+
+      await Membership.create(
+        [
+          {
+            userId: newUser._id,
+            organizationId: newOrg._id,
+            role: 'org_owner',
+            status: 'active',
+          },
+        ],
+        { session },
+      );
+
+      return { newUser, newOrg };
+    });
+
+    user = created.newUser;
+    activeOrgId = String(created.newOrg._id);
+  } else {
+    if (user.status !== 'active') {
+      throw Errors.forbidden('Your account is suspended or pending activation', 'ACCOUNT_INACTIVE');
+    }
+
+    if (!user.googleId) {
+      user.googleId = googleId;
+      user.authProvider = user.authProvider === 'local' ? 'both' : user.authProvider;
+    }
+    if (!user.emailVerifiedAt) user.emailVerifiedAt = new Date();
+    if (!user.avatarUrl && avatarUrl) user.avatarUrl = avatarUrl;
+    user.lastLoginAt = new Date();
+    await user.save();
+
+    const membership = await Membership.findOne({ userId: user._id, status: 'active' }).sort({
+      createdAt: 1,
+    });
+    if (!membership) {
+      throw Errors.forbidden('No active organization workspace found', 'NO_MEMBERSHIP');
+    }
+    activeOrgId = String(membership.organizationId);
+  }
+
+  const { token, expiresAt } = await createSessionForUser(
+    user._id,
+    new mongoose.Types.ObjectId(activeOrgId),
+    req,
+  );
+
+  await recordAudit({
+    actorId: String(user._id),
+    actorEmail: email,
+    organizationId: activeOrgId,
+    action: isNewUser ? 'auth.register_google' : 'auth.login_google',
+    resource: 'session',
+    outcome: 'success',
+    req,
+  });
+
+  const bundle = await buildSessionBundle(String(user._id), activeOrgId);
+  return { token, expiresAt, ...bundle };
 }
 
 export async function resetPassword(rawToken: string, newPassword: string): Promise<void> {

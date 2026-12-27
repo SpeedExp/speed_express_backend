@@ -92,7 +92,7 @@ export async function requireAuth(req: Request, _res: Response, next: NextFuncti
       userId: String(user._id),
       email: user.email,
       name: user.name,
-      phone: user.phone,
+      phone: user.phone || '',
       isSuperAdmin: user.isSuperAdmin,
       organizationId: String(org._id),
       organizationName: org.name,
