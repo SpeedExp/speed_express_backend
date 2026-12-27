@@ -1,0 +1,603 @@
+import type { Request } from 'express';
+import mongoose from 'mongoose';
+import { env } from '../config/env';
+import { withTransaction } from '../config/database';
+import {
+  generateOpaqueToken,
+  generateSixDigitOtp,
+  hashOtp,
+  hashPassword,
+  sha256,
+  timingSafeEqualHex,
+  verifyDummyPassword,
+  verifyPassword,
+} from '../common/crypto';
+import { Errors } from '../common/errors';
+import { normalizeEmail, normalizePhone, slugify } from '../common/normalize';
+import type { AuthContext } from '../common/types';
+import { getPermissionsForRole } from '../permissions/rbac';
+import { User } from '../models/User';
+import { Organization } from '../models/Organization';
+import { Membership } from '../models/Membership';
+import { Session } from '../models/Session';
+import { OtpRecord, type OtpPurpose } from '../models/OtpRecord';
+import { PasswordResetToken } from '../models/PasswordResetToken';
+import { enqueueEmail, enqueueSms } from '../queues/queues';
+import { isDevEmailAdapter } from '../integrations/messaging/emailAdapter';
+import { isDevSmsAdapter } from '../integrations/messaging/smsAdapter';
+import { recordAudit } from './audit.service';
+
+export interface RegisterInput {
+  name: string;
+  email: string;
+  phone: string;
+  password: string;
+  organizationName: string;
+}
+
+export interface SessionBundle {
+  token: string;
+  expiresAt: Date;
+  user: {
+    id: string;
+    name: string;
+    email: string;
+    phone: string;
+    isSuperAdmin: boolean;
+    emailVerified: boolean;
+    phoneVerified: boolean;
+    status: string;
+  };
+  activeOrganization: {
+    id: string;
+    name: string;
+    slug: string;
+    plan: string;
+    status: string;
+    role: string;
+    walletBalance: number;
+    permissions: string[];
+  };
+  memberships: Array<{
+    organizationId: string;
+    organizationName: string;
+    organizationSlug: string;
+    role: string;
+    status: string;
+  }>;
+}
+
+async function createSessionForUser(
+  userId: mongoose.Types.ObjectId,
+  organizationId: mongoose.Types.ObjectId,
+  req?: Request,
+): Promise<{ token: string; expiresAt: Date }> {
+  const token = generateOpaqueToken(32);
+  const tokenHash = sha256(token);
+  const expiresAt = new Date(Date.now() + env.SESSION_TTL_DAYS * 24 * 60 * 60 * 1000);
+
+  await Session.create({
+    userId,
+    activeOrganizationId: organizationId,
+    tokenHash,
+    expiresAt,
+    ipAddress: req?.ip || '',
+    userAgent: (req?.header('user-agent') || '').slice(0, 300),
+    lastSeenAt: new Date(),
+  });
+
+  return { token, expiresAt };
+}
+
+export async function buildSessionBundle(
+  userId: string,
+  activeOrgId?: string,
+): Promise<Omit<SessionBundle, 'token' | 'expiresAt'>> {
+  const user = await User.findById(userId).lean();
+  if (!user) throw Errors.notFound('User');
+
+  const memberships = await Membership.find({ userId: user._id, status: 'active' })
+    .populate<{ organizationId: { _id: mongoose.Types.ObjectId; name: string; slug: string; plan: string; status: string; walletBalance: number } }>('organizationId')
+    .lean();
+
+  const validMemberships = memberships.filter((m) => m.organizationId && m.organizationId.status !== 'suspended');
+
+  let activeMembership = activeOrgId
+    ? validMemberships.find((m) => String(m.organizationId._id) === activeOrgId)
+    : validMemberships[0];
+
+  if (!activeMembership && user.isSuperAdmin && activeOrgId) {
+    const org = await Organization.findById(activeOrgId).lean();
+    if (org) {
+      return {
+        user: {
+          id: String(user._id),
+          name: user.name,
+          email: user.email,
+          phone: user.phone,
+          isSuperAdmin: user.isSuperAdmin,
+          emailVerified: Boolean(user.emailVerifiedAt),
+          phoneVerified: Boolean(user.phoneVerifiedAt),
+          status: user.status,
+        },
+        activeOrganization: {
+          id: String(org._id),
+          name: org.name,
+          slug: org.slug,
+          plan: org.plan,
+          status: org.status,
+          role: 'super_admin',
+          walletBalance: org.walletBalance,
+          permissions: getPermissionsForRole('super_admin'),
+        },
+        memberships: validMemberships.map((m) => ({
+          organizationId: String(m.organizationId._id),
+          organizationName: m.organizationId.name,
+          organizationSlug: m.organizationId.slug,
+          role: m.role,
+          status: m.status,
+        })),
+      };
+    }
+  }
+
+  if (!activeMembership) {
+    throw Errors.forbidden('No active organization workspace found for this account');
+  }
+
+  const org = activeMembership.organizationId;
+  const effectiveRole = user.isSuperAdmin ? 'super_admin' : activeMembership.role;
+
+  return {
+    user: {
+      id: String(user._id),
+      name: user.name,
+      email: user.email,
+      phone: user.phone,
+      isSuperAdmin: user.isSuperAdmin,
+      emailVerified: Boolean(user.emailVerifiedAt),
+      phoneVerified: Boolean(user.phoneVerifiedAt),
+      status: user.status,
+    },
+    activeOrganization: {
+      id: String(org._id),
+      name: org.name,
+      slug: org.slug,
+      plan: org.plan,
+      status: org.status,
+      role: effectiveRole,
+      walletBalance: org.walletBalance,
+      permissions: getPermissionsForRole(effectiveRole),
+    },
+    memberships: validMemberships.map((m) => ({
+      organizationId: String(m.organizationId._id),
+      organizationName: m.organizationId.name,
+      organizationSlug: m.organizationId.slug,
+      role: m.role,
+      status: m.status,
+    })),
+  };
+}
+
+export async function registerUser(input: RegisterInput, req?: Request): Promise<SessionBundle> {
+  const email = normalizeEmail(input.email);
+  const phone = normalizePhone(input.phone);
+
+  const existing = await User.findOne({ $or: [{ email }, { phone }] }).lean();
+  if (existing) {
+    throw Errors.conflict(
+      'An account with this email or mobile number already exists.',
+      'ACCOUNT_EXISTS',
+    );
+  }
+
+  const passwordHash = await hashPassword(input.password);
+  const slug = slugify(input.organizationName);
+
+  const created = await withTransaction(async (session) => {
+    const [user] = await User.create(
+      [
+        {
+          name: input.name.trim(),
+          email,
+          phone,
+          passwordHash,
+          status: 'active', // Allows immediate dashboard onboarding; verification banner shown until OTP verified
+          isSuperAdmin: false,
+          lastLoginAt: new Date(),
+        },
+      ],
+      { session },
+    );
+
+    const [org] = await Organization.create(
+      [
+        {
+          name: input.organizationName.trim(),
+          slug,
+          ownerId: user._id,
+          plan: 'starter',
+          status: 'active',
+          walletBalance: 0,
+        },
+      ],
+      { session },
+    );
+
+    await Membership.create(
+      [
+        {
+          userId: user._id,
+          organizationId: org._id,
+          role: 'org_owner',
+          status: 'active',
+        },
+      ],
+      { session },
+    );
+
+    return { user, org };
+  });
+
+  const { token, expiresAt } = await createSessionForUser(created.user._id, created.org._id, req);
+
+  await enqueueEmail({
+    to: email,
+    subject: 'Welcome to Speed Express!',
+    html: `<p>Hi ${created.user.name}, your workspace <strong>${created.org.name}</strong> is ready.</p>`,
+    text: `Hi ${created.user.name}, your workspace ${created.org.name} is ready.`,
+  });
+
+  await recordAudit({
+    actorId: String(created.user._id),
+    actorEmail: email,
+    organizationId: String(created.org._id),
+    action: 'auth.register',
+    resource: 'user',
+    resourceId: String(created.user._id),
+    outcome: 'success',
+    req,
+    metadata: { organizationSlug: slug },
+  });
+
+  const bundle = await buildSessionBundle(String(created.user._id), String(created.org._id));
+  return { token, expiresAt, ...bundle };
+}
+
+export async function loginWithPassword(
+  emailRaw: string,
+  password: string,
+  req?: Request,
+): Promise<SessionBundle> {
+  const email = normalizeEmail(emailRaw);
+  const user = await User.findOne({ email }).select('+passwordHash');
+
+  if (!user) {
+    await verifyDummyPassword(password);
+    throw Errors.unauthorized('Invalid email or password', 'INVALID_CREDENTIALS');
+  }
+
+  const valid = await verifyPassword(user.passwordHash, password);
+  if (!valid) {
+    await recordAudit({
+      actorId: String(user._id),
+      actorEmail: email,
+      action: 'auth.login',
+      resource: 'session',
+      outcome: 'failure',
+      req,
+      metadata: { reason: 'invalid_password' },
+    });
+    throw Errors.unauthorized('Invalid email or password', 'INVALID_CREDENTIALS');
+  }
+
+  if (user.status !== 'active') {
+    throw Errors.forbidden('Your account is suspended or pending activation', 'ACCOUNT_INACTIVE');
+  }
+
+  const membership = await Membership.findOne({ userId: user._id, status: 'active' }).sort({
+    createdAt: 1,
+  });
+  if (!membership) {
+    throw Errors.forbidden('No active organization workspace found', 'NO_MEMBERSHIP');
+  }
+
+  user.lastLoginAt = new Date();
+  await user.save();
+
+  const { token, expiresAt } = await createSessionForUser(user._id, membership.organizationId, req);
+
+  await recordAudit({
+    actorId: String(user._id),
+    actorEmail: email,
+    organizationId: String(membership.organizationId),
+    action: 'auth.login',
+    resource: 'session',
+    outcome: 'success',
+    req,
+  });
+
+  const bundle = await buildSessionBundle(String(user._id), String(membership.organizationId));
+  return { token, expiresAt, ...bundle };
+}
+
+export async function sendOtp(
+  contactRaw: string,
+  purpose: OtpPurpose,
+  channel: 'email' | 'sms',
+): Promise<{ message: string; expiresInSeconds: number; devOtp?: string }> {
+  const contact = channel === 'email' ? normalizeEmail(contactRaw) : normalizePhone(contactRaw);
+
+  const recent = await OtpRecord.findOne({
+    contact,
+    purpose,
+    consumedAt: null,
+  }).sort({ createdAt: -1 });
+
+  if (recent) {
+    const elapsedSec = (Date.now() - recent.lastSentAt.getTime()) / 1000;
+    if (elapsedSec < env.OTP_RESEND_COOLDOWN_SECONDS) {
+      const wait = Math.ceil(env.OTP_RESEND_COOLDOWN_SECONDS - elapsedSec);
+      throw Errors.tooManyRequests(`Please wait ${wait}s before requesting a new OTP.`, wait);
+    }
+  }
+
+  const user = await User.findOne(channel === 'email' ? { email: contact } : { phone: contact }).lean();
+  const otp = generateSixDigitOtp();
+  const otpHash = hashOtp(contact, purpose, otp);
+  const expiresAt = new Date(Date.now() + env.OTP_EXPIRY_MINUTES * 60 * 1000);
+
+  await OtpRecord.create({
+    userId: user?._id ?? null,
+    contact,
+    channel,
+    purpose,
+    otpHash,
+    expiresAt,
+    attempts: 0,
+    maxAttempts: env.OTP_MAX_ATTEMPTS,
+    resendCount: recent ? recent.resendCount + 1 : 0,
+    lastSentAt: new Date(),
+  });
+
+  // Never leak account existence on login/reset requests
+  if (channel === 'email') {
+    await enqueueEmail({
+      to: contact,
+      subject: `Speed Express OTP: ${otp}`,
+      html: `<p>Your Speed Express verification code is <strong>${otp}</strong>. Valid for ${env.OTP_EXPIRY_MINUTES} minutes.</p>`,
+      text: `Your Speed Express verification code is ${otp}. Valid for ${env.OTP_EXPIRY_MINUTES} minutes.`,
+    });
+  } else {
+    await enqueueSms({
+      to: contact,
+      body: `Your Speed Express OTP is ${otp}. Valid for ${env.OTP_EXPIRY_MINUTES} minutes. Do not share this code.`,
+    });
+  }
+
+  const exposeDevCode =
+    !env.isProduction &&
+    env.OTP_EXPOSE_DEV_CODE &&
+    ((channel === 'email' && isDevEmailAdapter()) || (channel === 'sms' && isDevSmsAdapter()));
+
+  return {
+    message: `If an eligible account exists, a 6-digit OTP has been sent via ${channel}.`,
+    expiresInSeconds: env.OTP_EXPIRY_MINUTES * 60,
+    ...(exposeDevCode ? { devOtp: otp } : {}),
+  };
+}
+
+export async function verifyOtpAndAct(
+  contactRaw: string,
+  channel: 'email' | 'sms',
+  purpose: OtpPurpose,
+  otp: string,
+  req?: Request,
+): Promise<{ verified: boolean; session?: SessionBundle; resetToken?: string }> {
+  const contact = channel === 'email' ? normalizeEmail(contactRaw) : normalizePhone(contactRaw);
+  const record = await OtpRecord.findOne({
+    contact,
+    purpose,
+    consumedAt: null,
+  })
+    .sort({ createdAt: -1 })
+    .select('+otpHash');
+
+  if (!record || record.expiresAt.getTime() <= Date.now()) {
+    throw Errors.badRequest('Invalid or expired OTP', undefined, 'OTP_INVALID');
+  }
+
+  if (record.attempts >= record.maxAttempts) {
+    throw Errors.tooManyRequests('Maximum OTP verification attempts exceeded. Request a new code.');
+  }
+
+  const candidateHash = hashOtp(contact, purpose, otp);
+  if (!timingSafeEqualHex(record.otpHash, candidateHash)) {
+    record.attempts += 1;
+    await record.save();
+    throw Errors.badRequest('Incorrect OTP code', { attemptsLeft: record.maxAttempts - record.attempts }, 'OTP_INVALID');
+  }
+
+  record.consumedAt = new Date();
+  await record.save();
+
+  const user = await User.findOne(channel === 'email' ? { email: contact } : { phone: contact });
+  if (!user) {
+    throw Errors.badRequest('Invalid or expired OTP', undefined, 'OTP_INVALID');
+  }
+
+  if (purpose === 'verify_email') {
+    user.emailVerifiedAt = new Date();
+    await user.save();
+    return { verified: true };
+  }
+
+  if (purpose === 'verify_phone') {
+    user.phoneVerifiedAt = new Date();
+    await user.save();
+    return { verified: true };
+  }
+
+  if (purpose === 'reset_password') {
+    const rawResetToken = generateOpaqueToken(32);
+    await PasswordResetToken.create({
+      userId: user._id,
+      tokenHash: sha256(rawResetToken),
+      expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+    });
+    return { verified: true, resetToken: rawResetToken };
+  }
+
+  // purpose === 'login'
+  if (user.status !== 'active') {
+    throw Errors.forbidden('Your account is suspended', 'ACCOUNT_INACTIVE');
+  }
+
+  const membership = await Membership.findOne({ userId: user._id, status: 'active' }).sort({
+    createdAt: 1,
+  });
+  if (!membership) throw Errors.forbidden('No active organization workspace found');
+
+  user.lastLoginAt = new Date();
+  if (channel === 'sms' && !user.phoneVerifiedAt) user.phoneVerifiedAt = new Date();
+  if (channel === 'email' && !user.emailVerifiedAt) user.emailVerifiedAt = new Date();
+  await user.save();
+
+  const { token, expiresAt } = await createSessionForUser(user._id, membership.organizationId, req);
+  const bundle = await buildSessionBundle(String(user._id), String(membership.organizationId));
+
+  await recordAudit({
+    actorId: String(user._id),
+    actorEmail: user.email,
+    organizationId: String(membership.organizationId),
+    action: 'auth.login_otp',
+    resource: 'session',
+    outcome: 'success',
+    req,
+  });
+
+  return { verified: true, session: { token, expiresAt, ...bundle } };
+}
+
+export async function logoutSession(sessionId: string, auth?: AuthContext, req?: Request): Promise<void> {
+  await Session.updateOne({ _id: sessionId }, { $set: { revokedAt: new Date() } });
+  if (auth) {
+    await recordAudit({
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      organizationId: auth.organizationId,
+      action: 'auth.logout',
+      resource: 'session',
+      resourceId: sessionId,
+      outcome: 'success',
+      req,
+    });
+  }
+}
+
+export async function logoutAllSessions(userId: string, auth?: AuthContext, req?: Request): Promise<number> {
+  const result = await Session.updateMany(
+    { userId, revokedAt: null },
+    { $set: { revokedAt: new Date() } },
+  );
+  if (auth) {
+    await recordAudit({
+      actorId: userId,
+      actorEmail: auth.email,
+      organizationId: auth.organizationId,
+      action: 'auth.logout_all',
+      resource: 'session',
+      outcome: 'success',
+      req,
+      metadata: { revokedCount: result.modifiedCount },
+    });
+  }
+  return result.modifiedCount;
+}
+
+export async function switchOrganization(
+  auth: AuthContext,
+  targetOrgId: string,
+): Promise<Omit<SessionBundle, 'token' | 'expiresAt'>> {
+  const org = await Organization.findById(targetOrgId).lean();
+  if (!org || org.status === 'suspended') {
+    throw Errors.notFound('Organization');
+  }
+
+  if (!auth.isSuperAdmin) {
+    const membership = await Membership.findOne({
+      userId: auth.userId,
+      organizationId: targetOrgId,
+      status: 'active',
+    }).lean();
+    if (!membership) {
+      throw Errors.forbidden('You do not belong to the requested organization');
+    }
+  }
+
+  await Session.updateOne(
+    { _id: auth.sessionId },
+    { $set: { activeOrganizationId: org._id } },
+  );
+
+  return buildSessionBundle(auth.userId, String(org._id));
+}
+
+export async function forgotPassword(emailRaw: string): Promise<{ message: string; devResetToken?: string }> {
+  const email = normalizeEmail(emailRaw);
+  const user = await User.findOne({ email }).lean();
+
+  let devResetToken: string | undefined;
+  if (user) {
+    const rawToken = generateOpaqueToken(32);
+    await PasswordResetToken.create({
+      userId: user._id,
+      tokenHash: sha256(rawToken),
+      expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+    });
+
+    await enqueueEmail({
+      to: email,
+      subject: 'Reset your Speed Express password',
+      html: `<p>Use this link to reset your password (expires in 15 min): <a href="${env.allowedOrigins[0]}/reset-password?token=${rawToken}">Reset Password</a></p>`,
+      text: `Reset your password at: ${env.allowedOrigins[0]}/reset-password?token=${rawToken}`,
+    });
+
+    if (!env.isProduction && env.OTP_EXPOSE_DEV_CODE && isDevEmailAdapter()) {
+      devResetToken = rawToken;
+    }
+  }
+
+  return {
+    message: 'If an account matches that email, a password reset link has been sent.',
+    ...(devResetToken ? { devResetToken } : {}),
+  };
+}
+
+export async function resetPassword(rawToken: string, newPassword: string): Promise<void> {
+  const tokenHash = sha256(rawToken);
+  const record = await PasswordResetToken.findOne({
+    tokenHash,
+    consumedAt: null,
+  });
+
+  if (!record || record.expiresAt.getTime() <= Date.now()) {
+    throw Errors.badRequest('Invalid or expired password reset token', undefined, 'INVALID_RESET_TOKEN');
+  }
+
+  const passwordHash = await hashPassword(newPassword);
+  await withTransaction(async (session) => {
+    await User.updateOne({ _id: record.userId }, { $set: { passwordHash } }, { session });
+    await PasswordResetToken.updateOne(
+      { _id: record._id },
+      { $set: { consumedAt: new Date() } },
+      { session },
+    );
+    // Revoke all active sessions on password reset for security
+    await Session.updateMany(
+      { userId: record.userId, revokedAt: null },
+      { $set: { revokedAt: new Date() } },
+      { session },
+    );
+  });
+}
