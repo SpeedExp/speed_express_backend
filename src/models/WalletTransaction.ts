@@ -29,8 +29,8 @@ export interface IWalletTransaction extends Document {
 
 const walletTransactionSchema = new Schema<IWalletTransaction>(
   {
-    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true },
-    type: { type: String, enum: ['credit', 'debit'], required: true },
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, immutable: true },
+    type: { type: String, enum: ['credit', 'debit'], required: true, immutable: true },
     category: {
       type: String,
       enum: [
@@ -42,17 +42,18 @@ const walletTransactionSchema = new Schema<IWalletTransaction>(
         'admin_adjustment',
       ],
       required: true,
+      immutable: true,
     },
-    amount: { type: Number, required: true, min: 0.01 },
-    balanceBefore: { type: Number, required: true },
-    balanceAfter: { type: Number, required: true },
-    idempotencyKey: { type: String, required: true, trim: true },
-    referenceType: { type: String, default: '' },
-    referenceId: { type: String, default: '' },
-    description: { type: String, required: true, maxlength: 300 },
+    amount: { type: Number, required: true, min: 0.01, immutable: true },
+    balanceBefore: { type: Number, required: true, immutable: true },
+    balanceAfter: { type: Number, required: true, immutable: true },
+    idempotencyKey: { type: String, required: true, trim: true, immutable: true },
+    referenceType: { type: String, default: '', immutable: true },
+    referenceId: { type: String, default: '', immutable: true },
+    description: { type: String, required: true, maxlength: 300, immutable: true },
     status: { type: String, enum: ['completed', 'pending', 'failed'], default: 'completed' },
-    createdBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
-    metadata: { type: Schema.Types.Mixed, default: {} },
+    createdBy: { type: Schema.Types.ObjectId, ref: 'User', default: null, immutable: true },
+    metadata: { type: Schema.Types.Mixed, default: {}, immutable: true },
   },
   {
     timestamps: { createdAt: true, updatedAt: false },

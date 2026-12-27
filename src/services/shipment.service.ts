@@ -1,4 +1,5 @@
 import type { Request } from 'express';
+import { cacheStore } from '../config/redis';
 import { Errors } from '../common/errors';
 import { parsePagination } from '../common/normalize';
 import type { AuthContext } from '../common/types';
@@ -211,6 +212,7 @@ export async function bookShipmentForOrder(
     metadata: { awb: shipment.awb, courierCode: selectedRate.courierCode, totalCharge: selectedRate.totalCharge },
   });
 
+  await cacheStore.del(`dash:${auth.organizationId}`);
   return shipment.toObject();
 }
 
@@ -300,6 +302,7 @@ export async function transitionShipmentStatus(
     });
   }
 
+  await cacheStore.del(`dash:${organizationId}`);
   return shipment.toObject();
 }
 

@@ -1,3 +1,4 @@
+import { cacheStore } from '../config/redis';
 import { Errors } from '../common/errors';
 import { generateOrderNumber, normalizePhone, parsePagination } from '../common/normalize';
 import type { AuthContext } from '../common/types';
@@ -98,6 +99,7 @@ export async function createOrder(auth: AuthContext, input: CreateOrderInput, re
     metadata: { orderNumber: order.orderNumber, paymentMode: order.paymentMode },
   });
 
+  await cacheStore.del(`dash:${auth.organizationId}`);
   return order.toObject();
 }
 
@@ -159,6 +161,7 @@ export async function cancelOrder(auth: AuthContext, orderId: string, req?: Requ
   }
   order.status = 'cancelled';
   await order.save();
+  await cacheStore.del(`dash:${auth.organizationId}`);
 
   await recordAudit({
     actorId: auth.userId,

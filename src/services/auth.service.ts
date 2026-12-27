@@ -47,6 +47,7 @@ export interface SessionBundle {
     isSuperAdmin: boolean;
     emailVerified: boolean;
     phoneVerified: boolean;
+    hasPassword: boolean;
     status: string;
   };
   activeOrganization: {
@@ -94,7 +95,7 @@ export async function buildSessionBundle(
   userId: string,
   activeOrgId?: string,
 ): Promise<Omit<SessionBundle, 'token' | 'expiresAt'>> {
-  const user = await User.findById(userId).lean();
+  const user = await User.findById(userId).select('+passwordHash').lean();
   if (!user) throw Errors.notFound('User');
 
   const memberships = await Membership.find({ userId: user._id, status: 'active' })
@@ -119,6 +120,7 @@ export async function buildSessionBundle(
           isSuperAdmin: user.isSuperAdmin,
           emailVerified: Boolean(user.emailVerifiedAt),
           phoneVerified: Boolean(user.phoneVerifiedAt),
+          hasPassword: Boolean(user.passwordHash),
           status: user.status,
         },
         activeOrganization: {
@@ -158,6 +160,7 @@ export async function buildSessionBundle(
       isSuperAdmin: user.isSuperAdmin,
       emailVerified: Boolean(user.emailVerifiedAt),
       phoneVerified: Boolean(user.phoneVerifiedAt),
+      hasPassword: Boolean(user.passwordHash),
       status: user.status,
     },
     activeOrganization: {

@@ -21,6 +21,7 @@ import {
 } from '../services/admin.service';
 import { transitionShipmentStatus } from '../services/shipment.service';
 import { Organization } from '../models/Organization';
+import { Session } from '../models/Session';
 import { User } from '../models/User';
 import { Errors } from '../common/errors';
 import { recordAudit } from '../services/audit.service';
@@ -122,6 +123,9 @@ adminRouter.patch('/users/:id/status', async (req, res, next) => {
     }
     const user = await User.findByIdAndUpdate(req.params.id, { $set: { status } }, { new: true }).lean();
     if (!user) throw Errors.notFound('User');
+    if (status === 'suspended') {
+      await Session.updateMany({ userId: user._id, revokedAt: null }, { $set: { revokedAt: new Date() } });
+    }
     await recordAudit({
       actorId: req.auth!.userId,
       actorEmail: req.auth!.email,
@@ -185,6 +189,16 @@ adminRouter.patch('/organizations/:id/plan', async (req, res, next) => {
       { new: true },
     ).lean();
     if (!org) throw Errors.notFound('Organization');
+    await recordAudit({
+      actorId: req.auth!.userId,
+      actorEmail: req.auth!.email,
+      organizationId: String(org._id),
+      action: 'admin.org.plan_update',
+      resource: 'organization',
+      resourceId: String(org._id),
+      req,
+      metadata: { plan },
+    });
     sendSuccess(res, org);
   } catch (err) {
     next(err);

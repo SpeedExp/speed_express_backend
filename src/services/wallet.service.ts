@@ -1,4 +1,5 @@
 import { withTransaction } from '../config/database';
+import { cacheStore } from '../config/redis';
 import { Errors } from '../common/errors';
 import type { AuthContext } from '../common/types';
 import { Organization } from '../models/Organization';
@@ -80,6 +81,9 @@ export async function postWalletLedger(input: PostLedgerInput) {
     await org.save({ session });
 
     return { transaction: tx.toObject(), balanceAfter, duplicate: false };
+  }).then(async (result) => {
+    await cacheStore.del(`dash:${input.organizationId}`);
+    return result;
   });
 }
 
