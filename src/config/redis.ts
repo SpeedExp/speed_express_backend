@@ -150,6 +150,24 @@ class CacheStore {
     this.memory.delete(key);
   }
 
+  async delByPrefix(prefix: string): Promise<void> {
+    if (this.isRedisReady() && this.client) {
+      try {
+        let cursor = '0';
+        do {
+          const [nextCursor, keys] = await this.client.scan(cursor, 'MATCH', `${prefix}*`, 'COUNT', 100);
+          cursor = nextCursor;
+          if (keys.length > 0) await this.client.del(...keys);
+        } while (cursor !== '0');
+      } catch {
+        // fallback below
+      }
+    }
+    for (const key of Array.from(this.memory.keys())) {
+      if (key.startsWith(prefix)) this.memory.delete(key);
+    }
+  }
+
   async incrementWithWindow(key: string, windowSeconds: number): Promise<{ count: number; ttl: number }> {
     if (this.isRedisReady() && this.client) {
       try {
