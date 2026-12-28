@@ -1,0 +1,105 @@
+import type { Permission, Role } from '../common/types';
+
+export const ALL_PERMISSIONS: Permission[] = [
+  'org:read',
+  'org:update',
+  'team:read',
+  'team:manage',
+  'pickup:read',
+  'pickup:manage',
+  'orders:read',
+  'orders:write',
+  'orders:bulk',
+  'shipments:read',
+  'shipments:book',
+  'shipments:cancel',
+  'shipments:update_status',
+  'rates:read',
+  'tracking:read',
+  'ndr:read',
+  'ndr:manage',
+  'returns:read',
+  'returns:manage',
+  'wallet:read',
+  'wallet:recharge',
+  'wallet:adjust',
+  'invoices:read',
+  'audit:read',
+  'dashboard:read',
+  'admin:platform',
+];
+
+export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
+  super_admin: ALL_PERMISSIONS,
+  org_owner: ALL_PERMISSIONS.filter((p) => p !== 'admin:platform' && p !== 'wallet:adjust'),
+  admin: ALL_PERMISSIONS.filter(
+    (p) => p !== 'admin:platform' && p !== 'wallet:adjust' && p !== 'org:update',
+  ),
+  manager: [
+    'org:read',
+    'team:read',
+    'pickup:read',
+    'pickup:manage',
+    'orders:read',
+    'orders:write',
+    'orders:bulk',
+    'shipments:read',
+    'shipments:book',
+    'shipments:cancel',
+    'shipments:update_status',
+    'rates:read',
+    'tracking:read',
+    'ndr:read',
+    'ndr:manage',
+    'returns:read',
+    'returns:manage',
+    'wallet:read',
+    'invoices:read',
+    'dashboard:read',
+  ],
+  operations: [
+    'org:read',
+    'pickup:read',
+    'orders:read',
+    'orders:write',
+    'shipments:read',
+    'shipments:book',
+    'shipments:update_status',
+    'rates:read',
+    'tracking:read',
+    'ndr:read',
+    'ndr:manage',
+    'returns:read',
+    'dashboard:read',
+  ],
+  finance: [
+    'org:read',
+    'orders:read',
+    'shipments:read',
+    'tracking:read',
+    'wallet:read',
+    'wallet:recharge',
+    'invoices:read',
+    'audit:read',
+    'dashboard:read',
+  ],
+  support: [
+    'org:read',
+    'orders:read',
+    'shipments:read',
+    'tracking:read',
+    'ndr:read',
+    'ndr:manage',
+    'returns:read',
+    'returns:manage',
+    'dashboard:read',
+  ],
+};
+
+export function getPermissionsForRole(role: Role): Permission[] {
+  return ROLE_PERMISSIONS[role] ?? [];
+}
+
+export function hasPermission(role: Role, permission: Permission): boolean {
+  return getPermissionsForRole(role).includes(permission);
+}
