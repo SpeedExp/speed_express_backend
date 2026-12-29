@@ -3,7 +3,8 @@ import helmet from 'helmet';
 import cors from 'cors';
 import compression from 'compression';
 import cookieParser from 'cookie-parser';
-import { env } from './config/env';
+import { env, isOriginAllowed } from './config/env';
+import { Errors } from './common/errors';
 import { requestContext } from './middleware/requestContext';
 import { csrfOriginCheck } from './middleware/security';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
@@ -26,14 +27,10 @@ export function createApp() {
     cors({
       origin(origin, callback) {
         if (!origin) return callback(null, true);
-        const normalized = origin.replace(/\/+$/, '');
-        const isLocalDev =
-          !env.isProduction &&
-          (normalized.startsWith('http://localhost:') || normalized.startsWith('http://127.0.0.1:'));
-        if (env.allowedOrigins.includes(normalized) || isLocalDev) {
+        if (isOriginAllowed(origin)) {
           return callback(null, true);
         }
-        return callback(new Error(`CORS origin not allowed: ${origin}`));
+        return callback(Errors.forbidden(`CORS origin not allowed: ${origin}`, 'CORS_NOT_ALLOWED'));
       },
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],

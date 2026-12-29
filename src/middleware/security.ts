@@ -1,5 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
-import { env } from '../config/env';
+import { env, isOriginAllowed } from '../config/env';
 import { Errors } from '../common/errors';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
@@ -22,12 +22,7 @@ export function csrfOriginCheck(req: Request, _res: Response, next: NextFunction
     return next();
   }
 
-  const normalizedOrigin = origin.replace(/\/+$/, '');
-  const isLocalDevOrigin =
-    !env.isProduction &&
-    (normalizedOrigin.startsWith('http://localhost:') ||
-      normalizedOrigin.startsWith('http://127.0.0.1:'));
-  if (!env.allowedOrigins.includes(normalizedOrigin) && !isLocalDevOrigin && !env.isTest) {
+  if (!isOriginAllowed(origin) && !env.isTest) {
     return next(Errors.forbidden('Invalid request origin', 'CSRF_ORIGIN_MISMATCH'));
   }
 

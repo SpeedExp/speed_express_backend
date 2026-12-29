@@ -73,3 +73,20 @@ export const env = {
     .map((u) => u.trim().replace(/\/+$/, ''))
     .filter(Boolean),
 };
+
+export function isOriginAllowed(origin: string): boolean {
+  const normalized = origin.trim().replace(/\/+$/, '');
+  if (!normalized) return false;
+  if (!env.isProduction && (normalized.startsWith('http://localhost:') || normalized.startsWith('http://127.0.0.1:'))) {
+    return true;
+  }
+  return env.allowedOrigins.some((pattern) => {
+    if (pattern === normalized) return true;
+    // Support narrow wildcard subdomain entries, e.g. https://speed-express-frontend-*.vercel.app
+    if (pattern.includes('*')) {
+      const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[a-zA-Z0-9-]+');
+      return new RegExp(`^${escaped}$`).test(normalized);
+    }
+    return false;
+  });
+}
