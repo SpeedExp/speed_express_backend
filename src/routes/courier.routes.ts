@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { validate } from '../middleware/validate';
 import { sendSuccess } from '../common/response';
 import { courierAdapter } from '../integrations/courier/mockExpress';
+import { getPublicBarcodeAvailability } from '../services/barcode.service';
 import { cacheStore } from '../config/redis';
 
 export const courierRouter = Router();
@@ -36,6 +37,15 @@ courierRouter.post('/rates', validate({ body: rateQuerySchema }), async (req, re
     const payload = { serviceability, rates, cached: false };
     await cacheStore.setJson(cacheKey, { serviceability, rates }, 120);
     sendSuccess(res, payload);
+  } catch (err) {
+    next(err);
+  }
+});
+
+courierRouter.get('/barcode-availability', async (_req, res, next) => {
+  try {
+    const items = await getPublicBarcodeAvailability();
+    sendSuccess(res, { items });
   } catch (err) {
     next(err);
   }

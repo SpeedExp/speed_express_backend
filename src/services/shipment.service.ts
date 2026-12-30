@@ -9,6 +9,18 @@ import { PickupAddress } from '../models/PickupAddress';
 import { Shipment, type ShipmentStatus } from '../models/Shipment';
 import { TrackingEvent } from '../models/TrackingEvent';
 import { NdrCase } from '../models/NdrCase';
+import {
+  CATEGORY_LABELS,
+  SHIPMENT_TYPE_LABELS,
+  type CourierCategory,
+  type ICourierBarcode,
+  type ShipmentType,
+} from '../models/CourierBarcode';
+import {
+  assignNextBarcodeAtomically,
+  linkBarcodeToShipment,
+  releaseClaimedBarcode,
+} from './barcode.service';
 import { postWalletLedger } from './wallet.service';
 import { recordAudit } from './audit.service';
 import { enqueueNotification } from '../queues/queues';
@@ -55,6 +67,10 @@ export async function bookShipmentForOrder(
   orderId: string,
   courierCode: string,
   req?: Request,
+  options?: {
+    courierCategory?: CourierCategory;
+    shipmentType?: ShipmentType;
+  },
 ) {
   const order = await Order.findOne({ _id: orderId, organizationId: auth.organizationId });
   if (!order) throw Errors.notFound('Order');
@@ -96,86 +112,154 @@ export async function bookShipmentForOrder(
     throw Errors.badRequest('Selected courier is not serviceable for this route.');
   }
 
-  // Debit wallet atomically with idempotency key tied to order + booking
-  const ledgerKey = `ship-debit:${order._id}:${selectedRate.courierCode}`;
-  await postWalletLedger({
-    organizationId: auth.organizationId,
-    type: 'debit',
-    category: 'shipment_charge',
-    amount: selectedRate.totalCharge,
-    idempotencyKey: ledgerKey,
-    referenceType: 'order',
-    referenceId: order.orderNumber,
-    description: `Shipping charge for ${order.orderNumber} (${selectedRate.serviceName})`,
-    createdBy: auth.userId,
-    metadata: { courierCode: selectedRate.courierCode },
-  });
+  // Strictly resolve Courier Category & Shipment Type (never fall back across categories!)
+  const resolvedCategory: CourierCategory =
+    options?.courierCategory ?? selectedRate.courierCategory;
 
-  const booking = await courierAdapter.bookShipment({
-    orderNumber: order.orderNumber,
-    courierCode: selectedRate.courierCode,
-    paymentMode: order.paymentMode,
-    codAmount: order.codAmount,
-    pickup: {
-      contactName: pickup.contactName,
-      phone: pickup.phone,
-      addressLine1: pickup.addressLine1,
-      city: pickup.city,
-      state: pickup.state,
-      pincode: pickup.pincode,
-    },
-    delivery: {
-      name: order.customer.name,
-      phone: order.customer.phone,
-      addressLine1: order.customer.addressLine1,
-      city: order.customer.city,
-      state: order.customer.state,
-      pincode: order.customer.pincode,
-    },
-    chargedWeightGrams: selectedRate.chargedWeightGrams,
-  });
+  if (options?.courierCategory && options.courierCategory !== selectedRate.courierCategory) {
+    throw Errors.badRequest(
+      `Selected courier "${selectedRate.serviceName}" belongs to ${CATEGORY_LABELS[selectedRate.courierCategory]}, not ${CATEGORY_LABELS[options.courierCategory]}.`,
+      undefined,
+      'CATEGORY_MISMATCH',
+    );
+  }
 
-  const shipment = await Shipment.create({
-    organizationId: auth.organizationId,
-    orderId: order._id,
-    orderNumber: order.orderNumber,
-    awb: booking.awb,
-    courierCode: selectedRate.courierCode,
-    courierName: selectedRate.courierName,
-    serviceName: selectedRate.serviceName,
-    status: 'booked',
-    paymentMode: order.paymentMode,
-    codAmount: order.codAmount,
-    shippingCharge: selectedRate.baseCharge,
-    codCharge: selectedRate.codCharge,
-    gstAmount: selectedRate.gstAmount,
-    totalCharge: selectedRate.totalCharge,
-    chargedWeightGrams: selectedRate.chargedWeightGrams,
-    estimatedDeliveryDate: new Date(selectedRate.estimatedDeliveryDate),
-    pickupScheduledAt: booking.pickupScheduledAt,
-    pickupSnapshot: {
-      label: pickup.label,
-      contactName: pickup.contactName,
-      phone: pickup.phone,
-      addressLine1: pickup.addressLine1,
-      city: pickup.city,
-      state: pickup.state,
-      pincode: pickup.pincode,
-    },
-    deliverySnapshot: {
-      name: order.customer.name,
-      phone: order.customer.phone,
-      addressLine1: order.customer.addressLine1,
-      addressLine2: order.customer.addressLine2,
-      city: order.customer.city,
-      state: order.customer.state,
-      pincode: order.customer.pincode,
-    },
-    currentLocation: `${pickup.city}, ${pickup.state}`,
-    labelUrl: booking.labelUrl,
-    providerReference: booking.providerReference,
-    createdBy: auth.userId,
-  });
+  const inferredType: ShipmentType =
+    order.packageDetails.chargedWeightGrams <= 500
+      ? 'document'
+      : order.packageDetails.chargedWeightGrams <= 1000
+        ? '1_kg'
+        : '1_5_kg';
+  const resolvedShipmentType: ShipmentType = options?.shipmentType ?? inferredType;
+
+  if (
+    selectedRate.availableShipmentTypes.length > 0 &&
+    !selectedRate.availableShipmentTypes.includes(resolvedShipmentType)
+  ) {
+    throw Errors.badRequest(
+      `${selectedRate.serviceName} does not support shipment type "${SHIPMENT_TYPE_LABELS[resolvedShipmentType]}".`,
+      undefined,
+      'SHIPMENT_TYPE_NOT_SUPPORTED',
+    );
+  }
+
+  // Atomically claim barcode BEFORE debiting wallet so out-of-stock never charges the user!
+  let claimedBarcode: ICourierBarcode | null = null;
+  if (selectedRate.useBarcodeInventory) {
+    claimedBarcode = await assignNextBarcodeAtomically({
+      courierCategory: resolvedCategory,
+      shipmentType: resolvedShipmentType,
+      courierCode: selectedRate.courierCode,
+      organizationId: auth.organizationId,
+      orderId: String(order._id),
+      orderNumber: order.orderNumber,
+      userId: auth.userId,
+    });
+  }
+
+  let shipment;
+  try {
+    // Debit wallet atomically with idempotency key tied to order + booking
+    const ledgerKey = `ship-debit:${order._id}:${selectedRate.courierCode}`;
+    await postWalletLedger({
+      organizationId: auth.organizationId,
+      type: 'debit',
+      category: 'shipment_charge',
+      amount: selectedRate.totalCharge,
+      idempotencyKey: ledgerKey,
+      referenceType: 'order',
+      referenceId: order.orderNumber,
+      description: `Shipping charge for ${order.orderNumber} (${selectedRate.serviceName})`,
+      createdBy: auth.userId,
+      metadata: {
+        courierCode: selectedRate.courierCode,
+        courierCategory: resolvedCategory,
+        shipmentType: resolvedShipmentType,
+      },
+    });
+
+    const booking = await courierAdapter.bookShipment({
+      orderNumber: order.orderNumber,
+      courierCode: selectedRate.courierCode,
+      paymentMode: order.paymentMode,
+      codAmount: order.codAmount,
+      pickup: {
+        contactName: pickup.contactName,
+        phone: pickup.phone,
+        addressLine1: pickup.addressLine1,
+        city: pickup.city,
+        state: pickup.state,
+        pincode: pickup.pincode,
+      },
+      delivery: {
+        name: order.customer.name,
+        phone: order.customer.phone,
+        addressLine1: order.customer.addressLine1,
+        city: order.customer.city,
+        state: order.customer.state,
+        pincode: order.customer.pincode,
+      },
+      chargedWeightGrams: selectedRate.chargedWeightGrams,
+    });
+
+    const assignedAwb = claimedBarcode ? claimedBarcode.barcode : booking.awb;
+
+    shipment = await Shipment.create({
+      organizationId: auth.organizationId,
+      orderId: order._id,
+      orderNumber: order.orderNumber,
+      awb: assignedAwb,
+      courierCode: selectedRate.courierCode,
+      courierName: selectedRate.courierName,
+      serviceName: selectedRate.serviceName,
+      courierCategory: resolvedCategory,
+      shipmentType: resolvedShipmentType,
+      barcodeId: claimedBarcode ? claimedBarcode._id : null,
+      barcodeSource: claimedBarcode ? 'inventory' : 'generated',
+      status: 'booked',
+      paymentMode: order.paymentMode,
+      codAmount: order.codAmount,
+      shippingCharge: selectedRate.baseCharge,
+      codCharge: selectedRate.codCharge,
+      gstAmount: selectedRate.gstAmount,
+      totalCharge: selectedRate.totalCharge,
+      chargedWeightGrams: selectedRate.chargedWeightGrams,
+      estimatedDeliveryDate: new Date(selectedRate.estimatedDeliveryDate),
+      pickupScheduledAt: booking.pickupScheduledAt,
+      pickupSnapshot: {
+        label: pickup.label,
+        contactName: pickup.contactName,
+        phone: pickup.phone,
+        addressLine1: pickup.addressLine1,
+        city: pickup.city,
+        state: pickup.state,
+        pincode: pickup.pincode,
+      },
+      deliverySnapshot: {
+        name: order.customer.name,
+        phone: order.customer.phone,
+        addressLine1: order.customer.addressLine1,
+        addressLine2: order.customer.addressLine2,
+        city: order.customer.city,
+        state: order.customer.state,
+        pincode: order.customer.pincode,
+      },
+      currentLocation: `${pickup.city}, ${pickup.state}`,
+      labelUrl: `/dashboard/shipments/${assignedAwb}/label`,
+      providerReference: booking.providerReference,
+      createdBy: auth.userId,
+    });
+
+    if (claimedBarcode) {
+      await linkBarcodeToShipment(claimedBarcode._id, shipment._id);
+    }
+  } catch (err) {
+    // Safety rollback: release barcode if debit or shipment creation failed
+    if (claimedBarcode) {
+      await releaseClaimedBarcode(claimedBarcode._id).catch(() => {});
+    }
+    throw err;
+  }
 
   order.status = 'booked';
   order.shipmentId = shipment._id;

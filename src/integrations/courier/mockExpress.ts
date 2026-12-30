@@ -1,5 +1,6 @@
 import { generateAwb } from '../../common/normalize';
 import { CourierRateCard } from '../../models/CourierRateCard';
+import type { CourierCategory, ShipmentType } from '../../models/CourierBarcode';
 import {
   calculateChargedWeightGrams,
   type BookShipmentInput,
@@ -14,6 +15,9 @@ export interface CarrierProfile {
   name: string;
   serviceName: string;
   mode: 'air' | 'surface';
+  courierCategory: CourierCategory;
+  availableShipmentTypes: ShipmentType[];
+  useBarcodeInventory: boolean;
   awbPrefix: string;
   base500g: number;
   extra500g: number;
@@ -31,6 +35,9 @@ export const DEFAULT_CARRIERS: CarrierProfile[] = [
     name: 'Speed Express',
     serviceName: 'SpeedX Air Priority',
     mode: 'air',
+    courierCategory: 'by_air',
+    availableShipmentTypes: ['document', '1_5_kg', '1_kg'],
+    useBarcodeInventory: true,
     awbPrefix: 'SXA',
     base500g: 68,
     extra500g: 36,
@@ -46,6 +53,9 @@ export const DEFAULT_CARRIERS: CarrierProfile[] = [
     name: 'Speed Express',
     serviceName: 'SpeedX Smart Surface',
     mode: 'surface',
+    courierCategory: 'by_road',
+    availableShipmentTypes: ['document', '1_5_kg', '1_kg'],
+    useBarcodeInventory: true,
     awbPrefix: 'SXS',
     base500g: 42,
     extra500g: 22,
@@ -61,6 +71,9 @@ export const DEFAULT_CARRIERS: CarrierProfile[] = [
     name: 'Delhivery',
     serviceName: 'Delhivery Surface',
     mode: 'surface',
+    courierCategory: 'by_road',
+    availableShipmentTypes: ['document', '1_5_kg', '1_kg'],
+    useBarcodeInventory: true,
     awbPrefix: 'DLV',
     base500g: 46,
     extra500g: 25,
@@ -76,6 +89,9 @@ export const DEFAULT_CARRIERS: CarrierProfile[] = [
     name: 'Blue Dart',
     serviceName: 'Blue Dart Apex Air',
     mode: 'air',
+    courierCategory: 'premium',
+    availableShipmentTypes: ['document', '1_5_kg', '1_kg'],
+    useBarcodeInventory: true,
     awbPrefix: 'BDX',
     base500g: 89,
     extra500g: 48,
@@ -91,6 +107,9 @@ export const DEFAULT_CARRIERS: CarrierProfile[] = [
     name: 'Xpressbees',
     serviceName: 'Xpressbees Standard',
     mode: 'surface',
+    courierCategory: 'by_road',
+    availableShipmentTypes: ['document', '1_5_kg', '1_kg'],
+    useBarcodeInventory: true,
     awbPrefix: 'XPB',
     base500g: 44,
     extra500g: 24,
@@ -112,6 +131,12 @@ async function getActiveCarriers(): Promise<CarrierProfile[]> {
         name: c.courierName,
         serviceName: c.serviceName,
         mode: c.mode,
+        courierCategory: c.courierCategory || (c.mode === 'air' ? 'by_air' : 'by_road'),
+        availableShipmentTypes:
+          Array.isArray(c.availableShipmentTypes) && c.availableShipmentTypes.length > 0
+            ? c.availableShipmentTypes
+            : ['document', '1_5_kg', '1_kg'],
+        useBarcodeInventory: c.useBarcodeInventory !== false,
         awbPrefix: c.awbPrefix,
         base500g: c.base500g,
         extra500g: c.extra500g,
@@ -141,6 +166,9 @@ export async function ensureDefaultRateCards(): Promise<void> {
           courierName: c.name,
           serviceName: c.serviceName,
           mode: c.mode,
+          courierCategory: c.courierCategory,
+          availableShipmentTypes: c.availableShipmentTypes,
+          useBarcodeInventory: c.useBarcodeInventory,
           awbPrefix: c.awbPrefix,
           base500g: c.base500g,
           extra500g: c.extra500g,
@@ -236,6 +264,9 @@ export class MockExpressAdapter implements CourierAdapter {
           courierName: c.name,
           serviceName: c.serviceName,
           mode: c.mode,
+          courierCategory: c.courierCategory,
+          availableShipmentTypes: c.availableShipmentTypes,
+          useBarcodeInventory: c.useBarcodeInventory,
           estimatedDays,
           estimatedDeliveryDate: eta.toISOString(),
           chargedWeightGrams,

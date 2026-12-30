@@ -7,6 +7,7 @@ import { isDatabaseHealthy } from '../config/database';
 import { cacheStore } from '../config/redis';
 import { ensureDefaultRateCards } from '../integrations/courier/mockExpress';
 import { AuditLog } from '../models/AuditLog';
+import { CourierBarcode, type CourierCategory, type ShipmentType } from '../models/CourierBarcode';
 import { CourierRateCard } from '../models/CourierRateCard';
 import { Membership } from '../models/Membership';
 import { NdrCase } from '../models/NdrCase';
@@ -374,7 +375,52 @@ export async function adjustOrganizationWalletAdmin(
 
 export async function listRateCardsAdmin() {
   await ensureDefaultRateCards();
-  return CourierRateCard.find().sort({ base500g: 1 }).lean();
+  const [cards, agg] = await Promise.all([
+    CourierRateCard.find().sort({ base500g: 1 }).lean(),
+    CourierBarcode.aggregate([
+      {
+        $group: {
+          _id: {
+            courierCategory: '$courierCategory',
+            courierCode: '$courierCode',
+            status: '$status',
+          },
+          count: { $sum: 1 },
+        },
+      },
+    ]),
+  ]);
+
+  return cards.map((card) => {
+    const cat = card.courierCategory || (card.mode === 'air' ? 'by_air' : 'by_road');
+    let available = 0;
+    let assigned = 0;
+    let voidCount = 0;
+    for (const row of agg) {
+      const sameCategory = row._id.courierCategory === cat;
+      const matchesPool = row._id.courierCode === card.courierCode || row._id.courierCode === '';
+      if (sameCategory && matchesPool) {
+        if (row._id.status === 'available') available += row.count;
+        if (row._id.status === 'assigned') assigned += row.count;
+        if (row._id.status === 'void') voidCount += row.count;
+      }
+    }
+    return {
+      ...card,
+      courierCategory: cat,
+      availableShipmentTypes:
+        Array.isArray(card.availableShipmentTypes) && card.availableShipmentTypes.length > 0
+          ? card.availableShipmentTypes
+          : ['document', '1_5_kg', '1_kg'],
+      useBarcodeInventory: card.useBarcodeInventory !== false,
+      barcodeStats: {
+        available,
+        assigned,
+        void: voidCount,
+        total: available + assigned + voidCount,
+      },
+    };
+  });
 }
 
 export async function upsertRateCardAdmin(
@@ -384,6 +430,9 @@ export async function upsertRateCardAdmin(
     courierName: string;
     serviceName: string;
     mode: 'air' | 'surface';
+    courierCategory?: CourierCategory;
+    availableShipmentTypes?: ShipmentType[];
+    useBarcodeInventory?: boolean;
     awbPrefix: string;
     base500g: number;
     extra500g: number;

@@ -13,6 +13,7 @@ process.env.REDIS_ENABLED = 'false';
 
 import { createApp } from '../src/app';
 import { connectDatabase, disconnectDatabase } from '../src/config/database';
+import { CourierBarcode } from '../src/models/CourierBarcode';
 
 let replSet: MongoMemoryReplSet;
 const app = createApp();
@@ -127,12 +128,27 @@ describe('Speed Express API — Security, Auth, Tenant Isolation & Logistics Flo
     expect(r2.body.data.duplicate).toBe(true);
     expect(r2.body.data.balanceAfter).toBe(1000);
 
+    // Seed matching barcode inventory for by_air + 1_kg before booking
+    await CourierBarcode.create({
+      barcode: 'SXA-TEST-000101',
+      courierCategory: 'by_air',
+      shipmentType: '1_kg',
+      status: 'available',
+    });
+
     // Book shipment
     const bookRes = await request(app)
       .post('/api/v1/shipments/book')
       .set('Authorization', `Bearer ${orgAToken}`)
-      .send({ orderId: orderAId, courierCode: 'speedx-air' });
+      .send({
+        orderId: orderAId,
+        courierCode: 'speedx-air',
+        courierCategory: 'by_air',
+        shipmentType: '1_kg',
+      });
     expect(bookRes.status).toBe(201);
+    expect(bookRes.body.data.awb).toBe('SXA-TEST-000101');
+    expect(bookRes.body.data.barcodeSource).toBe('inventory');
     const awb = bookRes.body.data.awb;
     const shipmentId = bookRes.body.data._id;
 

@@ -1,4 +1,5 @@
 import mongoose, { Schema, type Document } from 'mongoose';
+import type { CourierCategory, ShipmentType } from './CourierBarcode';
 
 export type ShipmentStatus =
   | 'pending'
@@ -23,6 +24,10 @@ export interface IShipment extends Document {
   courierCode: string;
   courierName: string;
   serviceName: string;
+  courierCategory?: CourierCategory;
+  shipmentType?: ShipmentType;
+  barcodeId?: mongoose.Types.ObjectId | null;
+  barcodeSource?: 'inventory' | 'generated';
   status: ShipmentStatus;
   paymentMode: 'prepaid' | 'cod';
   codAmount: number;
@@ -69,6 +74,10 @@ const shipmentSchema = new Schema<IShipment>(
     courierCode: { type: String, required: true, trim: true },
     courierName: { type: String, required: true, trim: true },
     serviceName: { type: String, required: true, trim: true },
+    courierCategory: { type: String, enum: ['by_road', 'by_air', 'premium'], default: undefined },
+    shipmentType: { type: String, enum: ['document', '1_5_kg', '1_kg'], default: undefined },
+    barcodeId: { type: Schema.Types.ObjectId, ref: 'CourierBarcode', default: null },
+    barcodeSource: { type: String, enum: ['inventory', 'generated'], default: 'generated' },
     status: {
       type: String,
       enum: [

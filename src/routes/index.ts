@@ -8,6 +8,7 @@ import { shipmentRouter } from './shipment.routes';
 import { trackingRouter, webhookRouter } from './tracking.routes';
 import { ndrRouter, returnRouter, walletRouter } from './wallet.routes';
 import { adminRouter, dashboardRouter } from './dashboard.routes';
+import { barcodeRouter } from './barcode.routes';
 
 export const apiRouter = Router();
 
@@ -23,4 +24,5 @@ apiRouter.use('/webhooks', webhookRouter);
 apiRouter.use('/wallet', walletRouter);
 apiRouter.use('/ndr', ndrRouter);
 apiRouter.use('/returns', returnRouter);
+apiRouter.use('/admin/barcodes', barcodeRouter);
 apiRouter.use('/admin', adminRouter);

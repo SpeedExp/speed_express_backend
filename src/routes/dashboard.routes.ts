@@ -246,6 +246,13 @@ const rateCardSchema = z.object({
   courierName: z.string().min(2).max(80),
   serviceName: z.string().min(2).max(100),
   mode: z.enum(['air', 'surface']),
+  courierCategory: z.enum(['by_road', 'by_air', 'premium']).optional().default('by_road'),
+  availableShipmentTypes: z
+    .array(z.enum(['document', '1_5_kg', '1_kg']))
+    .min(1, 'Select at least one shipment type')
+    .optional()
+    .default(['document', '1_5_kg', '1_kg']),
+  useBarcodeInventory: z.boolean().optional().default(true),
   awbPrefix: z.string().min(2).max(6),
   base500g: z.coerce.number().min(1).max(5000),
   extra500g: z.coerce.number().min(0).max(5000),

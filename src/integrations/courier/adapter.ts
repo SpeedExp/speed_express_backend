@@ -1,3 +1,5 @@
+import type { CourierCategory, ShipmentType } from '../../models/CourierBarcode';
+
 export interface RateQuoteInput {
   pickupPincode: string;
   deliveryPincode: string;
@@ -14,6 +16,9 @@ export interface RateQuote {
   courierName: string;
   serviceName: string;
   mode: 'air' | 'surface';
+  courierCategory: CourierCategory;
+  availableShipmentTypes: ShipmentType[];
+  useBarcodeInventory: boolean;
   estimatedDays: number;
   estimatedDeliveryDate: string;
   chargedWeightGrams: number;
