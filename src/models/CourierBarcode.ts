@@ -32,6 +32,8 @@ export interface ICourierBarcode extends Document {
   assignedOrganizationId?: mongoose.Types.ObjectId | null;
   assignedAt?: Date | null;
   assignedBy?: mongoose.Types.ObjectId | null;
+  issueDate?: Date | null;
+  expiryDate?: Date | null;
   batchId?: string;
   importedBy?: mongoose.Types.ObjectId | null;
   notes?: string;
@@ -80,6 +82,8 @@ const courierBarcodeSchema = new Schema<ICourierBarcode>(
     assignedOrganizationId: { type: Schema.Types.ObjectId, ref: 'Organization', default: null },
     assignedAt: { type: Date, default: null },
     assignedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
+    issueDate: { type: Date, default: null },
+    expiryDate: { type: Date, default: null, index: true },
     batchId: { type: String, default: '', index: true },
     importedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
     notes: { type: String, default: '', maxlength: 300 },

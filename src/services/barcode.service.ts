@@ -187,15 +187,37 @@ export async function listBarcodesAdmin(query: Record<string, unknown>) {
   };
 }
 
+export interface ParsedBarcodeEntry {
+  rowNumber: number;
+  raw: string;
+  issueDate?: Date | null;
+  expiryDate?: Date | null;
+}
+
+function parseExcelDate(val: unknown): Date | null {
+  if (val === null || val === undefined || val === '') return null;
+  if (val instanceof Date && !Number.isNaN(val.getTime())) return val;
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    const parsed = XLSX.SSF.parse_date_code(val);
+    if (parsed) {
+      return new Date(Date.UTC(parsed.y, parsed.m - 1, parsed.d));
+    }
+  }
+  const str = String(val).trim();
+  if (!str) return null;
+  const d = new Date(str);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
 /**
- * Extracts candidate barcode strings from an uploaded Excel (.xlsx/.xls/.csv) buffer.
- * Supports headers named barcode / awb / awb_number / tracking / tracking_number / code,
- * or falls back cleanly to column A if no recognized header is present.
+ * Extracts candidate barcode / consignment number strings from an uploaded Excel (.xlsx/.xls/.csv) buffer.
+ * Supports headers named Consignment Numbers / Consignment Number / CN / Barcode / AWB / Tracking Number,
+ * and automatically reads optional Issue Date and Expiry Date columns.
  */
-export function parseBarcodesFromExcelBuffer(buffer: Buffer): Array<{ rowNumber: number; raw: string }> {
+export function parseBarcodesFromExcelBuffer(buffer: Buffer): ParsedBarcodeEntry[] {
   let workbook: XLSX.WorkBook;
   try {
-    workbook = XLSX.read(buffer, { type: 'buffer', raw: false });
+    workbook = XLSX.read(buffer, { type: 'buffer', raw: false, cellDates: true });
   } catch {
     throw Errors.badRequest('Unable to read Excel file. Please upload a valid .xlsx, .xls, or .csv file.');
   }
@@ -219,8 +241,16 @@ export function parseBarcodesFromExcelBuffer(buffer: Buffer): Array<{ rowNumber:
   );
 
   const recognizedHeaders = new Set([
+    'consignmentnumbers',
+    'consignmentnumber',
+    'consignmentno',
+    'consignment',
+    'cn',
+    'cnno',
+    'cnnumber',
     'barcode',
     'barcodenumber',
+    'barcodes',
     'awb',
     'awbnumber',
     'awbno',
@@ -232,25 +262,37 @@ export function parseBarcodesFromExcelBuffer(buffer: Buffer): Array<{ rowNumber:
   ]);
 
   let colIdx = headerRow.findIndex((h) => recognizedHeaders.has(h));
+  const issueDateIdx = headerRow.findIndex((h) => h === 'issuedate' || h === 'issued');
+  const expiryDateIdx = headerRow.findIndex((h) => h === 'expirydate' || h === 'expiry' || h === 'expiresat' || h === 'validtill');
   let startRow = 1;
 
   if (colIdx === -1) {
-    // If first cell looks like a barcode, treat file as headerless single-column list
     const firstVal = normalizeBarcode(rows[0]?.[0]);
     colIdx = 0;
-    startRow = isValidBarcodeFormat(firstVal) && !firstVal.includes('BARCODE') ? 0 : 1;
+    startRow =
+      isValidBarcodeFormat(firstVal) &&
+      !firstVal.includes('BARCODE') &&
+      !firstVal.includes('CONSIGNMENT')
+        ? 0
+        : 1;
   }
 
-  const extracted: Array<{ rowNumber: number; raw: string }> = [];
+  const extracted: ParsedBarcodeEntry[] = [];
   for (let i = startRow; i < rows.length; i++) {
-    const cell = rows[i]?.[colIdx];
+    const row = rows[i] ?? [];
+    const cell = row[colIdx];
     const trimmed = String(cell ?? '').trim();
     if (!trimmed) continue;
-    extracted.push({ rowNumber: i + 1, raw: trimmed });
+    extracted.push({
+      rowNumber: i + 1,
+      raw: trimmed,
+      issueDate: issueDateIdx >= 0 ? parseExcelDate(row[issueDateIdx]) : null,
+      expiryDate: expiryDateIdx >= 0 ? parseExcelDate(row[expiryDateIdx]) : null,
+    });
   }
 
   if (extracted.length === 0) {
-    throw Errors.badRequest('No barcode values found in the uploaded Excel file.');
+    throw Errors.badRequest('No consignment/barcode numbers found in the uploaded Excel file.');
   }
 
   return extracted;
@@ -276,7 +318,7 @@ export async function importBarcodes(
     shipmentType: ShipmentType;
     courierCode?: string;
     notes?: string;
-    entries: Array<{ rowNumber: number; raw: string }>;
+    entries: ParsedBarcodeEntry[];
   },
   req?: Request,
 ): Promise<BarcodeImportReport> {
@@ -288,7 +330,12 @@ export async function importBarcodes(
   const courierCode = (params.courierCode || '').trim().toLowerCase();
 
   const seenInFile = new Set<string>();
-  const validCandidates: Array<{ rowNumber: number; barcode: string }> = [];
+  const validCandidates: Array<{
+    rowNumber: number;
+    barcode: string;
+    issueDate: Date | null;
+    expiryDate: Date | null;
+  }> = [];
   const errors: Array<{ rowNumber: number; value: string; reason: string }> = [];
 
   let duplicateInFileCount = 0;
@@ -321,7 +368,12 @@ export async function importBarcodes(
     }
 
     seenInFile.add(normalized);
-    validCandidates.push({ rowNumber: entry.rowNumber, barcode: normalized });
+    validCandidates.push({
+      rowNumber: entry.rowNumber,
+      barcode: normalized,
+      issueDate: entry.issueDate ?? null,
+      expiryDate: entry.expiryDate ?? null,
+    });
   }
 
   // Check existing barcodes in DB (across ALL categories & types — barcodes are globally unique!)
@@ -338,6 +390,8 @@ export async function importBarcodes(
     shipmentType: ShipmentType;
     courierCode: string;
     status: 'available';
+    issueDate: Date | null;
+    expiryDate: Date | null;
     batchId: string;
     importedBy: string;
     notes: string;
@@ -363,6 +417,8 @@ export async function importBarcodes(
       shipmentType: params.shipmentType,
       courierCode,
       status: 'available',
+      issueDate: candidate.issueDate,
+      expiryDate: candidate.expiryDate,
       batchId,
       importedBy: auth.userId,
       notes: (params.notes || '').trim(),
@@ -435,10 +491,12 @@ export async function assignNextBarcodeAtomically(params: {
   userId: string;
   session?: mongoose.ClientSession;
 }): Promise<ICourierBarcode> {
+  const now = new Date();
   const filterBase = {
     courierCategory: params.courierCategory,
     shipmentType: params.shipmentType,
     status: 'available' as const,
+    $or: [{ expiryDate: null }, { expiryDate: { $exists: false } }, { expiryDate: { $gt: now } }],
   };
 
   const update = {
@@ -592,7 +650,9 @@ export async function buildBarcodesExportWorkbook(query: Record<string, unknown>
   const dataSheetRows = rows.map((r) => {
     const org = r.assignedOrganizationId as unknown as { name?: string } | null;
     return {
-      Barcode: r.barcode,
+      'Consignment Numbers': r.barcode,
+      'Issue Date': r.issueDate ? new Date(r.issueDate).toISOString().slice(0, 10) : '',
+      'Expiry Date': r.expiryDate ? new Date(r.expiryDate).toISOString().slice(0, 10) : '',
       'Courier Category': CATEGORY_LABELS[r.courierCategory],
       'Shipment Type': SHIPMENT_TYPE_LABELS[r.shipmentType],
       'Courier Code': r.courierCode || 'Shared Pool',
@@ -602,7 +662,6 @@ export async function buildBarcodesExportWorkbook(query: Record<string, unknown>
       'Assigned At': r.assignedAt ? new Date(r.assignedAt).toISOString() : '',
       'Import Batch': r.batchId || '',
       Notes: r.notes || '',
-      'Created At': r.createdAt ? new Date(r.createdAt).toISOString() : '',
     };
   });
 
@@ -621,10 +680,12 @@ export async function buildBarcodesExportWorkbook(query: Record<string, unknown>
   const wsData = XLSX.utils.json_to_sheet(
     dataSheetRows.length > 0
       ? dataSheetRows
-      : [{ Barcode: '', 'Courier Category': '', 'Shipment Type': '', Status: '' }],
+      : [{ 'Consignment Numbers': '', 'Issue Date': '', 'Expiry Date': '', 'Courier Category': '', 'Shipment Type': '', Status: '' }],
   );
   wsData['!cols'] = [
     { wch: 22 },
+    { wch: 14 },
+    { wch: 14 },
     { wch: 16 },
     { wch: 14 },
     { wch: 18 },
@@ -634,7 +695,6 @@ export async function buildBarcodesExportWorkbook(query: Record<string, unknown>
     { wch: 22 },
     { wch: 18 },
     { wch: 24 },
-    { wch: 22 },
   ];
   XLSX.utils.book_append_sheet(wb, wsData, 'Barcodes');
 
@@ -656,13 +716,13 @@ export async function buildBarcodesExportWorkbook(query: Record<string, unknown>
 
 export function buildImportTemplateWorkbook(): Buffer {
   const sampleRows = [
-    { Barcode: 'SXR-DOC-100001', Notes: 'Sample barcode 1' },
-    { Barcode: 'SXR-DOC-100002', Notes: 'Sample barcode 2' },
-    { Barcode: 'SXR-DOC-100003', Notes: 'Replace with real barcodes' },
+    { 'Consignment Numbers': '7D202179889', 'Issue Date': '2026-12-26', 'Expiry Date': '' },
+    { 'Consignment Numbers': '7D202179890', 'Issue Date': '2026-12-26', 'Expiry Date': '' },
+    { 'Consignment Numbers': '7D202179891', 'Issue Date': '2026-12-26', 'Expiry Date': '2027-06-30' },
   ];
   const wb = XLSX.utils.book_new();
   const ws = XLSX.utils.json_to_sheet(sampleRows);
-  ws['!cols'] = [{ wch: 24 }, { wch: 28 }];
-  XLSX.utils.book_append_sheet(wb, ws, 'Barcodes');
+  ws['!cols'] = [{ wch: 24 }, { wch: 16 }, { wch: 16 }];
+  XLSX.utils.book_append_sheet(wb, ws, 'Consignments');
   return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
 }

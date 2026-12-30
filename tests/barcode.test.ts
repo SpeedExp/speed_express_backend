@@ -178,4 +178,47 @@ describe('Courier Barcode Management System', () => {
     expect(wb.SheetNames).toContain('Barcodes');
     expect(wb.SheetNames).toContain('Summary');
   });
+
+  it('imports Consignment Numbers CSV format with Issue Date & Expiry Date and skips expired barcodes', async () => {
+    const csv = [
+      'Consignment Numbers,Issue Date,Expiry Date',
+      '7D202179889,2026-12-26,',
+      '7D202179890,2026-01-01,2026-02-01', // expired!
+    ].join('\n');
+
+    const res = await request(app)
+      .post('/api/v1/admin/barcodes/import')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .field('courierCategory', 'premium')
+      .field('shipmentType', 'document')
+      .attach('file', Buffer.from(csv, 'utf8'), 'consignments.csv');
+
+    expect(res.status).toBe(201);
+    expect(res.body.data.importedCount).toBe(2);
+
+    const saved = await CourierBarcode.findOne({ barcode: '7D202179889' }).lean();
+    expect(saved?.issueDate).toBeTruthy();
+
+    // Should assign non-expired 7D202179889 and skip expired 7D202179890
+    const claim = await assignNextBarcodeAtomically({
+      courierCategory: 'premium',
+      shipmentType: 'document',
+      organizationId: orgId,
+      orderId: new mongoose.Types.ObjectId().toString(),
+      orderNumber: 'ORD-CN-1',
+      userId,
+    });
+    expect(claim.barcode).toBe('7D202179889');
+
+    await expect(
+      assignNextBarcodeAtomically({
+        courierCategory: 'premium',
+        shipmentType: 'document',
+        organizationId: orgId,
+        orderId: new mongoose.Types.ObjectId().toString(),
+        orderNumber: 'ORD-CN-2',
+        userId,
+      }),
+    ).rejects.toMatchObject({ code: 'BARCODE_OUT_OF_STOCK' });
+  });
 });
