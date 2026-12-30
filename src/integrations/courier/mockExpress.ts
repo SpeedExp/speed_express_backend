@@ -131,7 +131,13 @@ async function getActiveCarriers(): Promise<CarrierProfile[]> {
         name: c.courierName,
         serviceName: c.serviceName,
         mode: c.mode,
-        courierCategory: c.courierCategory || (c.mode === 'air' ? 'by_air' : 'by_road'),
+        courierCategory:
+          c.courierCategory ||
+          (c.courierCode === 'bluedart-air'
+            ? 'premium'
+            : c.mode === 'air'
+              ? 'by_air'
+              : 'by_road'),
         availableShipmentTypes:
           Array.isArray(c.availableShipmentTypes) && c.availableShipmentTypes.length > 0
             ? c.availableShipmentTypes

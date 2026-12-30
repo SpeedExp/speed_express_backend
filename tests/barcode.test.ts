@@ -199,6 +199,15 @@ describe('Courier Barcode Management System', () => {
     const saved = await CourierBarcode.findOne({ barcode: '7D202179889' }).lean();
     expect(saved?.issueDate).toBeTruthy();
 
+    // Public availability endpoint MUST report exact non-zero non-expired count!
+    const availRes = await request(app).get('/api/v1/couriers/barcode-availability');
+    expect(availRes.status).toBe(200);
+    const premDocBucket = availRes.body.data.items.find(
+      (i: { courierCategory: string; shipmentType: string }) =>
+        i.courierCategory === 'premium' && i.shipmentType === 'document',
+    );
+    expect(premDocBucket.available).toBe(1); // Only 7D202179889 (7D202179890 is expired!)
+
     // Should assign non-expired 7D202179889 and skip expired 7D202179890
     const claim = await assignNextBarcodeAtomically({
       courierCategory: 'premium',

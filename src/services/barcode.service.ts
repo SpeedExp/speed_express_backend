@@ -108,37 +108,65 @@ export async function getBarcodeInventorySummary(courierCode?: string): Promise<
 }
 
 export async function getPublicBarcodeAvailability() {
+  const now = new Date();
   const agg = await CourierBarcode.aggregate([
-    { $match: { status: 'available' } },
+    {
+      $match: {
+        status: 'available',
+        $or: [{ expiryDate: null }, { expiryDate: { $exists: false } }, { expiryDate: { $gt: now } }],
+      },
+    },
     {
       $group: {
         _id: {
           courierCategory: '$courierCategory',
           shipmentType: '$shipmentType',
+          courierCode: '$courierCode',
         },
-        available: { $sum: 1 },
+        count: { $sum: 1 },
       },
     },
   ]);
 
-  const map: Record<string, number> = {};
+  const totalsMap: Record<string, number> = {};
+  const sharedMap: Record<string, number> = {};
+  const byCourierMap: Record<string, Record<string, number>> = {};
+
   for (const cat of COURIER_CATEGORIES) {
     for (const type of SHIPMENT_TYPES) {
-      map[`${cat}:${type}`] = 0;
+      const key = `${cat}:${type}`;
+      totalsMap[key] = 0;
+      sharedMap[key] = 0;
+      byCourierMap[key] = {};
     }
   }
+
   for (const row of agg) {
-    map[`${row._id.courierCategory}:${row._id.shipmentType}`] = row.count;
+    const key = `${row._id.courierCategory}:${row._id.shipmentType}`;
+    const code = String(row._id.courierCode || '').toLowerCase();
+    const cnt = Number(row.count ?? 0);
+    totalsMap[key] = (totalsMap[key] ?? 0) + cnt;
+    if (!code) {
+      sharedMap[key] = (sharedMap[key] ?? 0) + cnt;
+    } else {
+      if (!byCourierMap[key]) byCourierMap[key] = {};
+      byCourierMap[key][code] = (byCourierMap[key][code] ?? 0) + cnt;
+    }
   }
 
   return COURIER_CATEGORIES.flatMap((cat) =>
-    SHIPMENT_TYPES.map((type) => ({
-      courierCategory: cat,
-      categoryLabel: CATEGORY_LABELS[cat],
-      shipmentType: type,
-      shipmentTypeLabel: SHIPMENT_TYPE_LABELS[type],
-      available: map[`${cat}:${type}`] ?? 0,
-    })),
+    SHIPMENT_TYPES.map((type) => {
+      const key = `${cat}:${type}`;
+      return {
+        courierCategory: cat,
+        categoryLabel: CATEGORY_LABELS[cat],
+        shipmentType: type,
+        shipmentTypeLabel: SHIPMENT_TYPE_LABELS[type],
+        available: totalsMap[key] ?? 0,
+        sharedAvailable: sharedMap[key] ?? 0,
+        byCourier: byCourierMap[key] ?? {},
+      };
+    }),
   );
 }
 
