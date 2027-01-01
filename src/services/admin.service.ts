@@ -5,19 +5,21 @@ import { generateTicketNumber, parsePagination } from '../common/normalize';
 import type { AuthContext } from '../common/types';
 import { isDatabaseHealthy } from '../config/database';
 import { cacheStore } from '../config/redis';
+import { calculateChargedWeightGrams } from '../integrations/courier/adapter';
 import { ensureDefaultRateCards } from '../integrations/courier/mockExpress';
 import { AuditLog } from '../models/AuditLog';
 import { CourierBarcode, type CourierCategory, type ShipmentType } from '../models/CourierBarcode';
 import { CourierRateCard } from '../models/CourierRateCard';
 import { Membership } from '../models/Membership';
 import { NdrCase } from '../models/NdrCase';
-import { Order } from '../models/Order';
+import { Order, type IOrderItem, type OrderStatus, type PaymentMode } from '../models/Order';
 import { Organization } from '../models/Organization';
 import { Shipment } from '../models/Shipment';
 import { SupportTicket } from '../models/SupportTicket';
 import { User } from '../models/User';
 import { WalletTransaction } from '../models/WalletTransaction';
 import { getQueueStatus } from '../queues/queues';
+import { getEffectiveAdminPermissions, resolveAccountType } from '../permissions/rbac';
 import { recordAudit } from './audit.service';
 import { postWalletLedger } from './wallet.service';
 
@@ -151,6 +153,7 @@ export async function listAllOrdersAdmin(query: Record<string, unknown>) {
       { 'customer.name': { $regex: escaped, $options: 'i' } },
       { 'customer.city': { $regex: escaped, $options: 'i' } },
       { 'customer.pincode': { $regex: escaped, $options: 'i' } },
+      { tags: { $regex: escaped, $options: 'i' } },
     ];
   }
 
@@ -158,7 +161,7 @@ export async function listAllOrdersAdmin(query: Record<string, unknown>) {
     Order.find(filter)
       .populate('organizationId', 'name slug')
       .populate('createdBy', 'name email')
-      .populate('shipmentId', 'awb status serviceName totalCharge')
+      .populate('shipmentId', 'awb status serviceName totalCharge shippingCharge codCharge gstAmount numberOfBoxes pieceAwbs tags')
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit)
@@ -180,6 +183,179 @@ export async function listAllOrdersAdmin(query: Record<string, unknown>) {
     },
     meta: { page, limit, total, totalPages: Math.ceil(total / limit) },
   };
+}
+
+export async function updateOrderAdmin(
+  auth: AuthContext,
+  orderId: string,
+  input: {
+    status?: OrderStatus;
+    paymentMode?: PaymentMode;
+    courierCategory?: CourierCategory;
+    shipmentType?: ShipmentType;
+    preferredCourierCode?: string;
+    tags?: string[];
+    numberOfBoxes?: number;
+    eWayBillNumber?: string;
+    orderValue?: number;
+    codAmount?: number;
+    customer?: {
+      name: string;
+      phone: string;
+      email?: string;
+      addressLine1: string;
+      addressLine2?: string;
+      city: string;
+      state: string;
+      pincode: string;
+    };
+    items?: IOrderItem[];
+    packageDetails?: {
+      weightGrams: number;
+      lengthCm: number;
+      breadthCm: number;
+      heightCm: number;
+    };
+    notes?: string;
+  },
+  req?: Request,
+) {
+  if (!Types.ObjectId.isValid(orderId)) throw Errors.badRequest('Invalid order ID');
+  const order = await Order.findById(orderId);
+  if (!order) throw Errors.notFound('Order');
+
+  const changedFields: string[] = [];
+
+  if (input.status !== undefined) {
+    order.status = input.status;
+    changedFields.push('status');
+  }
+  if (input.paymentMode !== undefined) {
+    order.paymentMode = input.paymentMode;
+    changedFields.push('paymentMode');
+  }
+  if (input.courierCategory !== undefined) {
+    order.courierCategory = input.courierCategory;
+    changedFields.push('courierCategory');
+  }
+  if (input.shipmentType !== undefined) {
+    order.shipmentType = input.shipmentType;
+    changedFields.push('shipmentType');
+  }
+  if (input.preferredCourierCode !== undefined) {
+    order.preferredCourierCode = input.preferredCourierCode.trim().toLowerCase();
+    changedFields.push('preferredCourierCode');
+  }
+  if (input.tags !== undefined) {
+    const seen = new Set<string>();
+    order.tags = input.tags
+      .map((t) => String(t || '').replace(/\D/g, '').slice(0, 24))
+      .filter((t) => {
+        if (!t || seen.has(t)) return false;
+        seen.add(t);
+        return true;
+      })
+      .slice(0, 8);
+    changedFields.push('tags');
+  }
+  if (input.numberOfBoxes !== undefined) {
+    order.numberOfBoxes = Math.max(1, Math.min(50, Math.round(input.numberOfBoxes)));
+    changedFields.push('numberOfBoxes');
+  }
+  if (input.eWayBillNumber !== undefined) {
+    order.eWayBillNumber = input.eWayBillNumber.trim();
+    changedFields.push('eWayBillNumber');
+  }
+  if (input.orderValue !== undefined) {
+    order.orderValue = input.orderValue;
+    changedFields.push('orderValue');
+  }
+  if (input.paymentMode === 'prepaid' || order.paymentMode === 'prepaid') {
+    order.codAmount = 0;
+  } else if (input.codAmount !== undefined) {
+    order.codAmount = input.codAmount;
+    changedFields.push('codAmount');
+  } else if (input.paymentMode === 'cod' && order.codAmount === 0) {
+    order.codAmount = order.orderValue;
+    changedFields.push('codAmount');
+  }
+  if (input.customer) {
+    order.customer = {
+      name: input.customer.name.trim(),
+      phone: input.customer.phone.trim(),
+      email: (input.customer.email ?? '').trim().toLowerCase(),
+      addressLine1: input.customer.addressLine1.trim(),
+      addressLine2: (input.customer.addressLine2 ?? '').trim(),
+      city: input.customer.city.trim(),
+      state: input.customer.state.trim(),
+      pincode: input.customer.pincode.trim(),
+    };
+    changedFields.push('customer');
+  }
+  if (input.items && input.items.length > 0) {
+    order.items = input.items.map((item) => ({
+      name: item.name.trim(),
+      sku: (item.sku ?? '').trim(),
+      quantity: item.quantity,
+      unitPrice: item.unitPrice,
+      weightGrams: item.weightGrams ?? 250,
+    }));
+    changedFields.push('items');
+  }
+  if (input.packageDetails) {
+    const { weightGrams, lengthCm, breadthCm, heightCm } = input.packageDetails;
+    const { volumetricWeightGrams, chargedWeightGrams } = calculateChargedWeightGrams(
+      weightGrams,
+      lengthCm,
+      breadthCm,
+      heightCm,
+    );
+    order.packageDetails = {
+      weightGrams,
+      lengthCm,
+      breadthCm,
+      heightCm,
+      volumetricWeightGrams,
+      chargedWeightGrams,
+    };
+    changedFields.push('packageDetails');
+  }
+  if (input.notes !== undefined) {
+    order.notes = input.notes.trim();
+    changedFields.push('notes');
+  }
+
+  await order.save();
+
+  // Keep linked Shipment in sync when Admin edits tags or E-Way Bill on a booked order
+  if (order.shipmentId) {
+    const shipmentSync: Record<string, unknown> = {};
+    if (input.tags !== undefined) shipmentSync.tags = order.tags;
+    if (input.eWayBillNumber !== undefined) shipmentSync.eWayBillNumber = order.eWayBillNumber;
+    if (Object.keys(shipmentSync).length > 0) {
+      await Shipment.updateOne({ _id: order.shipmentId }, { $set: shipmentSync });
+    }
+  }
+
+  await cacheStore.del(`dash:${String(order.organizationId)}`);
+
+  await recordAudit({
+    actorId: auth.userId,
+    actorEmail: auth.email,
+    organizationId: String(order.organizationId),
+    action: 'admin.order.update',
+    resource: 'order',
+    resourceId: String(order._id),
+    outcome: 'success',
+    req,
+    metadata: { orderNumber: order.orderNumber, changedFields },
+  });
+
+  return Order.findById(order._id)
+    .populate('organizationId', 'name slug')
+    .populate('createdBy', 'name email')
+    .populate('shipmentId', 'awb status serviceName totalCharge shippingCharge codCharge gstAmount numberOfBoxes pieceAwbs tags')
+    .lean();
 }
 
 export async function listAllShipmentsAdmin(query: Record<string, unknown>) {
@@ -235,32 +411,48 @@ export async function listAllUsersAdmin(query: Record<string, unknown>) {
   const orderMap = new Map(orderStats.map((o) => [String(o._id), o.count]));
   const spendMap = new Map(spendStats.map((s) => [String(s._id), s.total]));
 
-  const items = users.map((u) => {
-    const userMemberships = memberships.filter((m) => String(m.userId) === String(u._id));
-    return {
-      ...u,
-      ordersCount: orderMap.get(String(u._id)) ?? 0,
-      shippingSpend: Math.round((spendMap.get(String(u._id)) ?? 0) * 100) / 100,
-      organizations: userMemberships
-        .filter((m) => m.organizationId)
-        .map((m) => {
-          const org = m.organizationId as unknown as {
-            _id: Types.ObjectId;
-            name: string;
-            slug: string;
-            walletBalance: number;
-            plan: string;
-          };
-          return {
-            organizationId: String(org._id),
-            name: org.name,
-            role: m.role,
-            walletBalance: org.walletBalance,
-            plan: org.plan,
-          };
-        }),
-    };
-  });
+  const items = users
+    .map((u) => {
+      const accountType = resolveAccountType(u);
+      const adminPermissions = getEffectiveAdminPermissions(accountType, u.adminPermissions);
+      const userMemberships = memberships.filter((m) => String(m.userId) === String(u._id));
+      return {
+        ...u,
+        accountType,
+        adminPermissions,
+        isSuperAdmin: accountType === 'super_admin',
+        ordersCount: orderMap.get(String(u._id)) ?? 0,
+        shippingSpend: Math.round((spendMap.get(String(u._id)) ?? 0) * 100) / 100,
+        organizations: userMemberships
+          .filter((m) => m.organizationId)
+          .map((m) => {
+            const org = m.organizationId as unknown as {
+              _id: Types.ObjectId;
+              name: string;
+              slug: string;
+              walletBalance: number;
+              plan: string;
+            };
+            return {
+              organizationId: String(org._id),
+              name: org.name,
+              role: m.role,
+              walletBalance: org.walletBalance,
+              plan: org.plan,
+            };
+          }),
+      };
+    })
+    .filter((u) => {
+      if (
+        query.accountType &&
+        typeof query.accountType === 'string' &&
+        ['super_admin', 'admin', 'employee', 'seller'].includes(query.accountType)
+      ) {
+        return u.accountType === query.accountType;
+      }
+      return true;
+    });
 
   return { items };
 }

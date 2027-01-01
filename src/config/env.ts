@@ -41,7 +41,15 @@ const envSchema = z.object({
 
   EMAIL_PROVIDER: z.enum(['console', 'resend', 'smtp']).default('console'),
   EMAIL_PROVIDER_API_KEY: z.string().optional().default(''),
-  EMAIL_FROM: z.string().email().default('noreply@speedxpress.in'),
+  EMAIL_FROM: z.string().min(3).default('speedexpress072@gmail.com'),
+  EMAIL_FROM_NAME: z.string().optional().default('Speed Express'),
+  EMAIL_REPLY_TO: z.string().optional().default('speedexpress072@gmail.com'),
+  SMTP_HOST: z.string().optional().default(''),
+  SMTP_PORT: z.coerce.number().int().min(1).max(65535).default(587),
+  SMTP_SECURE: boolFromEnv(false),
+  SMTP_USER: z.string().optional().default(''),
+  SMTP_PASS: z.string().optional().default(''),
+  PUBLIC_APP_URL: z.string().optional().default(''),
 
   SMS_PROVIDER: z.enum(['console', 'msg91', 'twilio']).default('console'),
   SMS_PROVIDER_API_KEY: z.string().optional().default(''),

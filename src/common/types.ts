@@ -1,3 +1,17 @@
+export type AccountType = 'super_admin' | 'admin' | 'employee' | 'seller';
+
+export type AdminPermission =
+  | 'admin:overview'
+  | 'admin:orders'
+  | 'admin:shipments'
+  | 'admin:tickets'
+  | 'admin:rates'
+  | 'admin:barcodes'
+  | 'admin:transactions'
+  | 'admin:wallet_adjust'
+  | 'admin:users'
+  | 'admin:audit';
+
 export type Role =
   | 'super_admin'
   | 'org_owner'
@@ -19,6 +33,8 @@ export interface AuthContext {
   name: string;
   phone: string;
   isSuperAdmin: boolean;
+  accountType: AccountType;
+  adminPermissions: AdminPermission[];
   organizationId: string;
   organizationName: string;
   organizationSlug: string;

@@ -15,8 +15,13 @@ import {
 } from '../common/crypto';
 import { Errors } from '../common/errors';
 import { normalizeEmail, normalizePhone, slugify } from '../common/normalize';
-import type { AuthContext } from '../common/types';
-import { getPermissionsForRole } from '../permissions/rbac';
+import type { AccountType, AdminPermission, AuthContext } from '../common/types';
+import {
+  getEffectiveAdminPermissions,
+  getPermissionsForRole,
+  isPlatformStaff,
+  resolveAccountType,
+} from '../permissions/rbac';
 import { User } from '../models/User';
 import { Organization } from '../models/Organization';
 import { Membership } from '../models/Membership';
@@ -27,6 +32,7 @@ import { enqueueEmail, enqueueSms } from '../queues/queues';
 import { isDevEmailAdapter } from '../integrations/messaging/emailAdapter';
 import { isDevSmsAdapter } from '../integrations/messaging/smsAdapter';
 import { recordAudit } from './audit.service';
+import { sendWelcomeNotificationEmail } from './emailNotification.service';
 
 export interface RegisterInput {
   name: string;
@@ -45,6 +51,8 @@ export interface SessionBundle {
     email: string;
     phone: string;
     isSuperAdmin: boolean;
+    accountType: AccountType;
+    adminPermissions: AdminPermission[];
     emailVerified: boolean;
     phoneVerified: boolean;
     hasPassword: boolean;
@@ -108,7 +116,11 @@ export async function buildSessionBundle(
     ? validMemberships.find((m) => String(m.organizationId._id) === activeOrgId)
     : validMemberships[0];
 
-  if (!activeMembership && user.isSuperAdmin && activeOrgId) {
+  const accountType = resolveAccountType(user);
+  const adminPermissions = getEffectiveAdminPermissions(accountType, user.adminPermissions);
+  const superAdmin = accountType === 'super_admin';
+
+  if (!activeMembership && isPlatformStaff(accountType) && activeOrgId) {
     const org = await Organization.findById(activeOrgId).lean();
     if (org) {
       return {
@@ -117,7 +129,9 @@ export async function buildSessionBundle(
           name: user.name,
           email: user.email,
           phone: user.phone || '',
-          isSuperAdmin: user.isSuperAdmin,
+          isSuperAdmin: superAdmin,
+          accountType,
+          adminPermissions,
           emailVerified: Boolean(user.emailVerifiedAt),
           phoneVerified: Boolean(user.phoneVerifiedAt),
           hasPassword: Boolean(user.passwordHash),
@@ -129,9 +143,9 @@ export async function buildSessionBundle(
           slug: org.slug,
           plan: org.plan,
           status: org.status,
-          role: 'super_admin',
+          role: superAdmin ? 'super_admin' : accountType,
           walletBalance: org.walletBalance,
-          permissions: getPermissionsForRole('super_admin'),
+          permissions: getPermissionsForRole(superAdmin ? 'super_admin' : 'support'),
         },
         memberships: validMemberships.map((m) => ({
           organizationId: String(m.organizationId._id),
@@ -149,7 +163,7 @@ export async function buildSessionBundle(
   }
 
   const org = activeMembership.organizationId;
-  const effectiveRole = user.isSuperAdmin ? 'super_admin' : activeMembership.role;
+  const effectiveRole = superAdmin ? 'super_admin' : activeMembership.role;
 
   return {
     user: {
@@ -157,7 +171,9 @@ export async function buildSessionBundle(
       name: user.name,
       email: user.email,
       phone: user.phone || '',
-      isSuperAdmin: user.isSuperAdmin,
+      isSuperAdmin: superAdmin,
+      accountType,
+      adminPermissions,
       emailVerified: Boolean(user.emailVerifiedAt),
       phoneVerified: Boolean(user.phoneVerifiedAt),
       hasPassword: Boolean(user.passwordHash),
@@ -207,6 +223,8 @@ export async function registerUser(input: RegisterInput, req?: Request): Promise
           phone,
           passwordHash,
           status: 'active', // Allows immediate dashboard onboarding; verification banner shown until OTP verified
+          accountType: 'seller',
+          adminPermissions: [],
           isSuperAdmin: false,
           lastLoginAt: new Date(),
         },
@@ -245,11 +263,13 @@ export async function registerUser(input: RegisterInput, req?: Request): Promise
 
   const { token, expiresAt } = await createSessionForUser(created.user._id, created.org._id, req);
 
-  await enqueueEmail({
-    to: email,
-    subject: 'Welcome to Speed Express!',
-    html: `<p>Hi ${created.user.name}, your workspace <strong>${created.org.name}</strong> is ready.</p>`,
-    text: `Hi ${created.user.name}, your workspace ${created.org.name} is ready.`,
+  void sendWelcomeNotificationEmail({
+    userId: String(created.user._id),
+    organizationId: String(created.org._id),
+    name: created.user.name,
+    email,
+    organizationName: created.org.name,
+    isGoogleSignup: false,
   });
 
   await recordAudit({
@@ -644,6 +664,8 @@ export async function loginWithGoogle(credential: string, req?: Request): Promis
             authProvider: 'google',
             emailVerifiedAt: new Date(),
             status: 'active',
+            accountType: 'seller',
+            adminPermissions: [],
             isSuperAdmin: false,
             lastLoginAt: new Date(),
           },
@@ -682,6 +704,15 @@ export async function loginWithGoogle(credential: string, req?: Request): Promis
 
     user = created.newUser;
     activeOrgId = String(created.newOrg._id);
+
+    void sendWelcomeNotificationEmail({
+      userId: String(user._id),
+      organizationId: activeOrgId,
+      name: user.name,
+      email,
+      organizationName: created.newOrg.name,
+      isGoogleSignup: true,
+    });
   } else {
     if (user.status !== 'active') {
       throw Errors.forbidden('Your account is suspended or pending activation', 'ACCOUNT_INACTIVE');

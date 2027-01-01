@@ -29,8 +29,14 @@ async function seed() {
       emailVerifiedAt: new Date(),
       phoneVerifiedAt: new Date(),
       status: 'active',
+      accountType: 'super_admin',
+      adminPermissions: [],
       isSuperAdmin: true,
     });
+  } else if (adminUser.accountType !== 'super_admin') {
+    adminUser.accountType = 'super_admin';
+    adminUser.isSuperAdmin = true;
+    await adminUser.save();
   }
 
   let platformOrg = await Organization.findOne({ slug: 'speed-express-hq' });
@@ -42,7 +48,7 @@ async function seed() {
       plan: 'enterprise',
       status: 'active',
       walletBalance: 0,
-      supportEmail: 'support@speedxpress.in',
+      supportEmail: 'speedexpress072@gmail.com',
       supportPhone: '+919999900001',
     });
   }
@@ -64,6 +70,8 @@ async function seed() {
       emailVerifiedAt: new Date(),
       phoneVerifiedAt: new Date(),
       status: 'active',
+      accountType: 'seller',
+      adminPermissions: [],
       isSuperAdmin: false,
     });
   }

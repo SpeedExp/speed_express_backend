@@ -1,4 +1,68 @@
-import type { Permission, Role } from '../common/types';
+import type { AccountType, AdminPermission, AuthContext, Permission, Role } from '../common/types';
+
+export const ADMIN_PERMISSIONS: AdminPermission[] = [
+  'admin:overview',
+  'admin:orders',
+  'admin:shipments',
+  'admin:tickets',
+  'admin:rates',
+  'admin:barcodes',
+  'admin:transactions',
+  'admin:wallet_adjust',
+  'admin:users',
+  'admin:audit',
+];
+
+const ADMIN_PERMISSION_SET = new Set<string>(ADMIN_PERMISSIONS);
+
+export function resolveAccountType(user: {
+  accountType?: string | null;
+  isSuperAdmin?: boolean;
+}): AccountType {
+  if (
+    user.accountType === 'super_admin' ||
+    user.accountType === 'admin' ||
+    user.accountType === 'employee' ||
+    user.accountType === 'seller'
+  ) {
+    return user.accountType;
+  }
+  return user.isSuperAdmin ? 'super_admin' : 'seller';
+}
+
+export function isPlatformStaff(accountType: AccountType): boolean {
+  return accountType === 'super_admin' || accountType === 'admin' || accountType === 'employee';
+}
+
+export function sanitizeAdminPermissions(raw?: string[] | null): AdminPermission[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<AdminPermission>();
+  for (const perm of raw) {
+    if (ADMIN_PERMISSION_SET.has(perm)) {
+      seen.add(perm as AdminPermission);
+    }
+  }
+  return Array.from(seen);
+}
+
+export function getEffectiveAdminPermissions(
+  accountType: AccountType,
+  rawPermissions?: string[] | null,
+): AdminPermission[] {
+  if (accountType === 'super_admin' || accountType === 'admin') {
+    return [...ADMIN_PERMISSIONS];
+  }
+  if (accountType === 'employee') {
+    return sanitizeAdminPermissions(rawPermissions);
+  }
+  return [];
+}
+
+export function hasAdminPermission(auth: Pick<AuthContext, 'accountType' | 'adminPermissions'>, perm: AdminPermission): boolean {
+  if (auth.accountType === 'super_admin' || auth.accountType === 'admin') return true;
+  if (auth.accountType !== 'employee') return false;
+  return auth.adminPermissions.includes(perm);
+}
 
 export const ALL_PERMISSIONS: Permission[] = [
   'org:read',

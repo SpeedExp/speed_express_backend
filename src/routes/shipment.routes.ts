@@ -15,7 +15,8 @@ shipmentRouter.use(requireAuth);
 
 const bookSchema = z.object({
   orderId: z.string().regex(/^[0-9a-fA-F]{24}$/),
-  courierCode: z.string().min(2).max(60),
+  pickupAddressId: z.string().regex(/^[0-9a-fA-F]{24}$/).optional(),
+  courierCode: z.string().min(2).max(60).optional(),
   courierCategory: z.enum(['by_road', 'by_air', 'premium']).optional(),
   shipmentType: z.enum(['document', '1_5_kg', '1_kg']).optional(),
 });
@@ -62,6 +63,7 @@ shipmentRouter.post('/book', requirePermission('shipments:book'), validate({ bod
       req.body.courierCode,
       req,
       {
+        pickupAddressId: req.body.pickupAddressId,
         courierCategory: req.body.courierCategory,
         shipmentType: req.body.shipmentType,
       },

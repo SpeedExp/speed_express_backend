@@ -1,4 +1,5 @@
 import mongoose, { Schema, type Document } from 'mongoose';
+import type { CourierCategory, ShipmentType } from './CourierBarcode';
 
 export type OrderStatus = 'pending' | 'ready_to_ship' | 'booked' | 'cancelled' | 'delivered';
 export type PaymentMode = 'prepaid' | 'cod';
@@ -6,6 +7,7 @@ export type PaymentMode = 'prepaid' | 'cod';
 export interface IOrderItem {
   name: string;
   sku?: string;
+  hsnCode?: string;
   quantity: number;
   unitPrice: number;
   weightGrams?: number;
@@ -19,6 +21,12 @@ export interface IOrder extends Document {
   channel: 'manual' | 'csv_bulk' | 'shopify' | 'woocommerce' | 'api';
   status: OrderStatus;
   paymentMode: PaymentMode;
+  courierCategory?: CourierCategory;
+  shipmentType?: ShipmentType;
+  preferredCourierCode?: string;
+  tags?: string[];
+  numberOfBoxes?: number;
+  eWayBillNumber?: string;
   orderValue: number;
   codAmount: number;
   customer: {
@@ -52,6 +60,7 @@ const orderItemSchema = new Schema<IOrderItem>(
   {
     name: { type: String, required: true, trim: true },
     sku: { type: String, trim: true, default: '' },
+    hsnCode: { type: String, trim: true, default: '' },
     quantity: { type: Number, required: true, min: 1 },
     unitPrice: { type: Number, required: true, min: 0 },
     weightGrams: { type: Number, default: 250, min: 1 },
@@ -75,6 +84,20 @@ const orderSchema = new Schema<IOrder>(
       default: 'ready_to_ship',
     },
     paymentMode: { type: String, enum: ['prepaid', 'cod'], required: true, default: 'prepaid' },
+    courierCategory: {
+      type: String,
+      enum: ['by_road', 'by_air', 'premium'],
+      default: 'by_road',
+    },
+    shipmentType: {
+      type: String,
+      enum: ['document', '1_5_kg', '1_kg'],
+      default: 'document',
+    },
+    preferredCourierCode: { type: String, trim: true, lowercase: true, default: '' },
+    tags: { type: [String], default: [] },
+    numberOfBoxes: { type: Number, default: 1, min: 1, max: 50 },
+    eWayBillNumber: { type: String, trim: true, default: '' },
     orderValue: { type: Number, required: true, min: 0 },
     codAmount: { type: Number, default: 0, min: 0 },
     customer: {

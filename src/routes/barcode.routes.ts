@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
-import { requireAuth, requireSuperAdmin } from '../middleware/auth';
+import { requireAdminPermission, requireAuth } from '../middleware/auth';
 import { validate } from '../middleware/validate';
 import { sendSuccess } from '../common/response';
 import { Errors } from '../common/errors';
@@ -18,7 +18,7 @@ import {
 import type { CourierCategory, ShipmentType } from '../models/CourierBarcode';
 
 export const barcodeRouter = Router();
-barcodeRouter.use(requireAuth, requireSuperAdmin);
+barcodeRouter.use(requireAuth, requireAdminPermission('admin:barcodes'));
 
 const ALLOWED_EXT = /\.(xlsx|xls|csv)$/i;
 const upload = multer({

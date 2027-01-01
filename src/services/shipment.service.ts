@@ -5,6 +5,8 @@ import { parsePagination } from '../common/normalize';
 import type { AuthContext } from '../common/types';
 import { courierAdapter } from '../integrations/courier/mockExpress';
 import { Order } from '../models/Order';
+import { Organization } from '../models/Organization';
+import { nextInvoiceNumber } from '../models/Counter';
 import { PickupAddress } from '../models/PickupAddress';
 import { Shipment, type ShipmentStatus } from '../models/Shipment';
 import { TrackingEvent } from '../models/TrackingEvent';
@@ -23,6 +25,10 @@ import {
 } from './barcode.service';
 import { postWalletLedger } from './wallet.service';
 import { recordAudit } from './audit.service';
+import {
+  sendShipmentBookedEmails,
+  sendShipmentStatusNotificationEmail,
+} from './emailNotification.service';
 import { enqueueNotification } from '../queues/queues';
 
 /**
@@ -65,9 +71,10 @@ const STATUS_TITLES: Record<ShipmentStatus, string> = {
 export async function bookShipmentForOrder(
   auth: AuthContext,
   orderId: string,
-  courierCode: string,
+  courierCode?: string,
   req?: Request,
   options?: {
+    pickupAddressId?: string;
     courierCategory?: CourierCategory;
     shipmentType?: ShipmentType;
   },
@@ -81,9 +88,19 @@ export async function bookShipmentForOrder(
     throw Errors.badRequest('Cannot book a cancelled order.');
   }
 
-  let pickup = order.pickupAddressId
-    ? await PickupAddress.findOne({ _id: order.pickupAddressId, organizationId: auth.organizationId }).lean()
-    : null;
+  let pickup = options?.pickupAddressId
+    ? await PickupAddress.findOne({
+        _id: options.pickupAddressId,
+        organizationId: auth.organizationId,
+        isActive: true,
+      }).lean()
+    : order.pickupAddressId
+      ? await PickupAddress.findOne({
+          _id: order.pickupAddressId,
+          organizationId: auth.organizationId,
+          isActive: true,
+        }).lean()
+      : null;
   if (!pickup) {
     pickup = await PickupAddress.findOne({
       organizationId: auth.organizationId,
@@ -107,14 +124,43 @@ export async function bookShipmentForOrder(
     declaredValue: order.orderValue,
   });
 
-  const selectedRate = rates.find((r) => r.courierCode === courierCode) ?? rates[0];
+  const inferredType: ShipmentType =
+    order.packageDetails.chargedWeightGrams <= 500
+      ? 'document'
+      : order.packageDetails.chargedWeightGrams <= 1000
+        ? '1_kg'
+        : '1_5_kg';
+  const requestedCategory: CourierCategory | undefined =
+    options?.courierCategory ?? order.courierCategory;
+  const resolvedShipmentType: ShipmentType =
+    options?.shipmentType ?? order.shipmentType ?? inferredType;
+
+  // Auto-select order's preferred courier partner, or lowest-priced serviceable carrier matching Category & Shipment Type
+  const effectiveCourierCode = courierCode || order.preferredCourierCode || undefined;
+  const selectedRate = effectiveCourierCode
+    ? rates.find((r) => r.courierCode === effectiveCourierCode)
+    : rates.find(
+        (r) =>
+          r.serviceable &&
+          (!requestedCategory || r.courierCategory === requestedCategory) &&
+          (r.availableShipmentTypes.length === 0 ||
+            r.availableShipmentTypes.includes(resolvedShipmentType)),
+      );
+
   if (!selectedRate || !selectedRate.serviceable) {
+    if (!effectiveCourierCode && requestedCategory) {
+      throw Errors.badRequest(
+        `No active serviceable courier configured for ${CATEGORY_LABELS[requestedCategory]} — ${SHIPMENT_TYPE_LABELS[resolvedShipmentType]}.`,
+        undefined,
+        'NO_COURIER_FOR_CATEGORY',
+      );
+    }
     throw Errors.badRequest('Selected courier is not serviceable for this route.');
   }
 
   // Strictly resolve Courier Category & Shipment Type (never fall back across categories!)
   const resolvedCategory: CourierCategory =
-    options?.courierCategory ?? selectedRate.courierCategory;
+    requestedCategory ?? selectedRate.courierCategory;
 
   if (options?.courierCategory && options.courierCategory !== selectedRate.courierCategory) {
     throw Errors.badRequest(
@@ -123,14 +169,6 @@ export async function bookShipmentForOrder(
       'CATEGORY_MISMATCH',
     );
   }
-
-  const inferredType: ShipmentType =
-    order.packageDetails.chargedWeightGrams <= 500
-      ? 'document'
-      : order.packageDetails.chargedWeightGrams <= 1000
-        ? '1_kg'
-        : '1_5_kg';
-  const resolvedShipmentType: ShipmentType = options?.shipmentType ?? inferredType;
 
   if (
     selectedRate.availableShipmentTypes.length > 0 &&
@@ -203,12 +241,50 @@ export async function bookShipmentForOrder(
     });
 
     const assignedAwb = claimedBarcode ? claimedBarcode.barcode : booking.awb;
+    const boxCount = Math.max(1, Math.min(50, Math.round(order.numberOfBoxes ?? 1)));
+    const pieceAwbs =
+      boxCount === 1
+        ? [assignedAwb]
+        : Array.from(
+            { length: boxCount },
+            (_, idx) => `${assignedAwb}-${String(idx + 1).padStart(3, '0')}`,
+          );
+
+    const normalizeState = (s: string) => s.trim().toLowerCase().replace(/\s+/g, ' ');
+    const isIntraState =
+      normalizeState(pickup.state || '') !== '' &&
+      normalizeState(pickup.state || '') === normalizeState(order.customer.state || '');
+    const round2 = (n: number) => Math.round(n * 100) / 100;
+    const cgstAmount = isIntraState ? round2(selectedRate.gstAmount / 2) : 0;
+    const sgstAmount = isIntraState ? round2(selectedRate.gstAmount - cgstAmount) : 0;
+    const igstAmount = isIntraState ? 0 : round2(selectedRate.gstAmount);
+
+    const hubCode = (city: string, pincode: string) =>
+      `${(city || 'X').trim().charAt(0).toUpperCase()}${(pincode || '00').slice(0, 2)}`;
+    const originHubCode = hubCode(pickup.city, pickup.pincode);
+    const destHubCode = hubCode(order.customer.city, order.customer.pincode);
+    const routingCode = `${originHubCode}-${destHubCode}-`;
+    const serviceBadge =
+      selectedRate.courierCategory === 'premium' || selectedRate.mode === 'air' ? '7X' : '7';
+    const invoiceDate = new Date();
+    const invoiceNumber = await nextInvoiceNumber(invoiceDate);
 
     shipment = await Shipment.create({
       organizationId: auth.organizationId,
       orderId: order._id,
       orderNumber: order.orderNumber,
       awb: assignedAwb,
+      numberOfBoxes: boxCount,
+      pieceAwbs,
+      tags: Array.isArray(order.tags) ? order.tags : [],
+      invoiceNumber,
+      invoiceDate,
+      mode: selectedRate.mode,
+      originHubCode,
+      destHubCode,
+      routingCode,
+      serviceBadge,
+      eWayBillNumber: order.eWayBillNumber || '',
       courierCode: selectedRate.courierCode,
       courierName: selectedRate.courierName,
       serviceName: selectedRate.serviceName,
@@ -223,6 +299,13 @@ export async function bookShipmentForOrder(
       codCharge: selectedRate.codCharge,
       gstAmount: selectedRate.gstAmount,
       totalCharge: selectedRate.totalCharge,
+      gstBreakdown: {
+        isIntraState,
+        taxRate: 18,
+        cgstAmount,
+        sgstAmount,
+        igstAmount,
+      },
       chargedWeightGrams: selectedRate.chargedWeightGrams,
       estimatedDeliveryDate: new Date(selectedRate.estimatedDeliveryDate),
       pickupScheduledAt: booking.pickupScheduledAt,
@@ -282,6 +365,51 @@ export async function bookShipmentForOrder(
     to: auth.email,
     subject: `Shipment booked: ${shipment.awb}`,
     body: `Order ${order.orderNumber} booked via ${selectedRate.serviceName}.`,
+  });
+
+  void sendShipmentBookedEmails({
+    organizationId: auth.organizationId,
+    organizationName: auth.organizationName,
+    sellerName: auth.name,
+    sellerEmail: auth.email,
+    orderNumber: order.orderNumber,
+    awb: shipment.awb,
+    pieceAwbs: shipment.pieceAwbs ?? [shipment.awb],
+    numberOfBoxes: shipment.numberOfBoxes ?? 1,
+    tags: shipment.tags ?? [],
+    invoiceNumber: shipment.invoiceNumber || order.orderNumber,
+    invoiceDate: shipment.invoiceDate || new Date(),
+    courierName: shipment.courierName,
+    serviceName: shipment.serviceName,
+    mode: shipment.mode || 'surface',
+    paymentMode: shipment.paymentMode,
+    codAmount: shipment.codAmount,
+    orderValue: order.orderValue,
+    chargedWeightGrams: shipment.chargedWeightGrams,
+    estimatedDeliveryDate: shipment.estimatedDeliveryDate || new Date(selectedRate.estimatedDeliveryDate),
+    shippingCharge: shipment.shippingCharge,
+    codCharge: shipment.codCharge,
+    gstAmount: shipment.gstAmount,
+    totalCharge: shipment.totalCharge,
+    isIntraState: Boolean(shipment.gstBreakdown?.isIntraState),
+    cgstAmount: shipment.gstBreakdown?.cgstAmount ?? 0,
+    sgstAmount: shipment.gstBreakdown?.sgstAmount ?? 0,
+    igstAmount: shipment.gstBreakdown?.igstAmount ?? 0,
+    customerEmail: order.customer.email,
+    deliverySnapshot: {
+      name: shipment.deliverySnapshot.name,
+      phone: shipment.deliverySnapshot.phone,
+      addressLine1: shipment.deliverySnapshot.addressLine1,
+      city: shipment.deliverySnapshot.city,
+      state: shipment.deliverySnapshot.state,
+      pincode: shipment.deliverySnapshot.pincode,
+    },
+    items: order.items.map((item) => ({
+      name: item.name,
+      sku: item.sku,
+      quantity: item.quantity,
+      unitPrice: item.unitPrice,
+    })),
   });
 
   await recordAudit({
@@ -387,6 +515,17 @@ export async function transitionShipmentStatus(
   }
 
   await cacheStore.del(`dash:${organizationId}`);
+
+  void sendShipmentStatusNotificationEmail({
+    organizationId,
+    createdByUserId: shipment.createdBy ? String(shipment.createdBy) : null,
+    orderNumber: shipment.orderNumber,
+    awb: shipment.awb,
+    status: nextStatus,
+    location: location || shipment.currentLocation || '',
+    description: description || STATUS_TITLES[nextStatus],
+  });
+
   return shipment.toObject();
 }
 
@@ -400,6 +539,8 @@ export async function listShipments(organizationId: string, query: Record<string
     const escaped = query.search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     filter.$or = [
       { awb: { $regex: escaped, $options: 'i' } },
+      { pieceAwbs: { $regex: escaped, $options: 'i' } },
+      { tags: { $regex: escaped, $options: 'i' } },
       { orderNumber: { $regex: escaped, $options: 'i' } },
       { 'deliverySnapshot.name': { $regex: escaped, $options: 'i' } },
     ];
@@ -413,14 +554,103 @@ export async function listShipments(organizationId: string, query: Record<string
   return { items, meta: { page, limit, total, totalPages: Math.ceil(total / limit) } };
 }
 
+async function buildShipmentDetail(shipment: Record<string, any>) {
+  const [events, order, org] = await Promise.all([
+    TrackingEvent.find({ shipmentId: shipment._id }).sort({ eventTime: -1 }).lean(),
+    Order.findById(shipment.orderId)
+      .select(
+        'orderValue codAmount notes items tags numberOfBoxes eWayBillNumber packageDetails courierCategory shipmentType createdAt',
+      )
+      .lean(),
+    Organization.findById(shipment.organizationId)
+      .select('name gstin pan billing supportEmail supportPhone')
+      .lean(),
+  ]);
+
+  const normState = (s?: string) => (s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const fallbackIntra =
+    normState(shipment.pickupSnapshot?.state) !== '' &&
+    normState(shipment.pickupSnapshot?.state) === normState(shipment.deliverySnapshot?.state);
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const gstAmt = shipment.gstAmount ?? 0;
+  const gstBreakdown =
+    shipment.gstBreakdown && typeof shipment.gstBreakdown.taxRate === 'number'
+      ? shipment.gstBreakdown
+      : {
+          isIntraState: fallbackIntra,
+          taxRate: 18,
+          cgstAmount: fallbackIntra ? round2(gstAmt / 2) : 0,
+          sgstAmount: fallbackIntra ? round2(gstAmt - round2(gstAmt / 2)) : 0,
+          igstAmount: fallbackIntra ? 0 : round2(gstAmt),
+        };
+  const hubCode = (city?: string, pin?: string) =>
+    `${(city || 'X').trim().charAt(0).toUpperCase()}${(pin || '00').slice(0, 2)}`;
+  const originHubCode =
+    shipment.originHubCode ||
+    hubCode(shipment.pickupSnapshot?.city, shipment.pickupSnapshot?.pincode);
+  const destHubCode =
+    shipment.destHubCode ||
+    hubCode(shipment.deliverySnapshot?.city, shipment.deliverySnapshot?.pincode);
+
+  return {
+    shipment: {
+      ...shipment,
+      numberOfBoxes: shipment.numberOfBoxes ?? order?.numberOfBoxes ?? 1,
+      pieceAwbs:
+        Array.isArray(shipment.pieceAwbs) && shipment.pieceAwbs.length > 0
+          ? shipment.pieceAwbs
+          : [shipment.awb],
+      tags:
+        Array.isArray(shipment.tags) && shipment.tags.length > 0
+          ? shipment.tags
+          : order?.tags ?? [],
+      invoiceNumber: shipment.invoiceNumber || `SX-REF-${shipment.orderNumber}`,
+      invoiceDate: shipment.invoiceDate || shipment.createdAt,
+      mode:
+        shipment.mode ||
+        (shipment.courierCategory === 'by_air' ||
+        shipment.courierCategory === 'premium' ||
+        /air|priority|apex/i.test(shipment.serviceName)
+          ? 'air'
+          : 'surface'),
+      originHubCode,
+      destHubCode,
+      routingCode: shipment.routingCode || `${originHubCode}-${destHubCode}-`,
+      serviceBadge:
+        shipment.serviceBadge ||
+        (shipment.courierCategory === 'premium' ||
+        shipment.courierCategory === 'by_air' ||
+        /air|priority|apex/i.test(shipment.serviceName)
+          ? '7X'
+          : '7'),
+      eWayBillNumber: shipment.eWayBillNumber || order?.eWayBillNumber || '',
+      gstBreakdown,
+    },
+    order: order ?? null,
+    organization: org ?? null,
+    events,
+    allowedNextStatuses: ALLOWED_TRANSITIONS[shipment.status as ShipmentStatus] ?? [],
+  };
+}
+
 export async function getShipmentDetail(organizationId: string, idOrAwb: string) {
+  const normalized = idOrAwb.toUpperCase();
   const query = /^[0-9a-fA-F]{24}$/.test(idOrAwb)
     ? { _id: idOrAwb, organizationId }
-    : { awb: idOrAwb.toUpperCase(), organizationId };
+    : { $or: [{ awb: normalized }, { pieceAwbs: normalized }], organizationId };
 
   const shipment = await Shipment.findOne(query).lean();
   if (!shipment) throw Errors.notFound('Shipment');
+  return buildShipmentDetail(shipment);
+}
 
-  const events = await TrackingEvent.find({ shipmentId: shipment._id }).sort({ eventTime: -1 }).lean();
-  return { shipment, events, allowedNextStatuses: ALLOWED_TRANSITIONS[shipment.status] };
+export async function getShipmentDetailAdmin(idOrAwb: string) {
+  const normalized = idOrAwb.toUpperCase();
+  const query = /^[0-9a-fA-F]{24}$/.test(idOrAwb)
+    ? { _id: idOrAwb }
+    : { $or: [{ awb: normalized }, { pieceAwbs: normalized }] };
+
+  const shipment = await Shipment.findOne(query).lean();
+  if (!shipment) throw Errors.notFound('Shipment');
+  return buildShipmentDetail(shipment);
 }

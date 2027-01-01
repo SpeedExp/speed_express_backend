@@ -81,8 +81,9 @@ export function calculateVolumetricWeightGrams(
   breadthCm: number,
   heightCm: number,
 ): number {
-  // Standard Indian courier divisor: 5000 cm³/kg
-  return Math.ceil(((lengthCm * breadthCm * heightCm) / 5000) * 1000);
+  // Standard Indian courier divisor: 5000 cm³/kg (avoid float drift like 1800.0000000000002)
+  const volumeCm3 = Math.max(0, lengthCm) * Math.max(0, breadthCm) * Math.max(0, heightCm);
+  return Math.max(1, Math.ceil((volumeCm3 * 1000) / 5000 - 1e-9));
 }
 
 export function calculateChargedWeightGrams(
@@ -93,7 +94,7 @@ export function calculateChargedWeightGrams(
 ): { volumetricWeightGrams: number; chargedWeightGrams: number } {
   const volumetricWeightGrams = calculateVolumetricWeightGrams(lengthCm, breadthCm, heightCm);
   const rawMax = Math.max(actualGrams, volumetricWeightGrams);
-  // Billable in 500g slabs
-  const chargedWeightGrams = Math.max(500, Math.ceil(rawMax / 500) * 500);
+  // Billable in 500g slabs (min 500g)
+  const chargedWeightGrams = Math.max(500, Math.ceil(rawMax / 500 - 1e-9) * 500);
   return { volumetricWeightGrams, chargedWeightGrams };
 }

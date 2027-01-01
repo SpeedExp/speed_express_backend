@@ -1,5 +1,5 @@
 import mongoose, { Schema, type Document } from 'mongoose';
-import type { UserStatus } from '../common/types';
+import type { AccountType, AdminPermission, UserStatus } from '../common/types';
 
 export interface IUser extends Document {
   _id: mongoose.Types.ObjectId;
@@ -13,6 +13,8 @@ export interface IUser extends Document {
   emailVerifiedAt?: Date | null;
   phoneVerifiedAt?: Date | null;
   status: UserStatus;
+  accountType?: AccountType;
+  adminPermissions: AdminPermission[];
   isSuperAdmin: boolean;
   lastLoginAt?: Date | null;
   createdAt: Date;
@@ -35,6 +37,16 @@ const userSchema = new Schema<IUser>(
       enum: ['pending_verification', 'active', 'suspended'],
       default: 'active',
       index: true,
+    },
+    accountType: {
+      type: String,
+      enum: ['super_admin', 'admin', 'employee', 'seller'],
+      default: 'seller',
+      index: true,
+    },
+    adminPermissions: {
+      type: [String],
+      default: [],
     },
     isSuperAdmin: { type: Boolean, default: false },
     lastLoginAt: { type: Date, default: null },

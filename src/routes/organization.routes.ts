@@ -138,6 +138,8 @@ orgRouter.post('/team', requirePermission('team:manage'), validate({ body: invit
         phone,
         passwordHash: await hashPassword(tempPassword),
         status: 'active',
+        accountType: 'seller',
+        adminPermissions: [],
         isSuperAdmin: false,
       });
     }

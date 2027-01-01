@@ -2,8 +2,15 @@ import type { NextFunction, Request, Response } from 'express';
 import { env } from '../config/env';
 import { sha256 } from '../common/crypto';
 import { Errors } from '../common/errors';
-import type { AuthContext, Permission } from '../common/types';
-import { getPermissionsForRole, hasPermission } from '../permissions/rbac';
+import type { AdminPermission, AuthContext, Permission } from '../common/types';
+import {
+  getEffectiveAdminPermissions,
+  getPermissionsForRole,
+  hasAdminPermission,
+  hasPermission,
+  isPlatformStaff,
+  resolveAccountType,
+} from '../permissions/rbac';
 import { Session } from '../models/Session';
 import { User } from '../models/User';
 import { Membership } from '../models/Membership';
@@ -82,23 +89,29 @@ export async function requireAuth(req: Request, _res: Response, next: NextFuncti
       return next(Errors.forbidden('Your organization workspace is suspended', 'ORG_SUSPENDED'));
     }
 
-    if (!membership && !user.isSuperAdmin) {
+    const accountType = resolveAccountType(user);
+    const adminPermissions = getEffectiveAdminPermissions(accountType, user.adminPermissions);
+    const superAdmin = accountType === 'super_admin';
+
+    if (!membership && !isPlatformStaff(accountType)) {
       return next(Errors.forbidden('You do not have active membership in this organization', 'NO_MEMBERSHIP'));
     }
 
-    const effectiveRole = user.isSuperAdmin ? 'super_admin' : membership!.role;
+    const effectiveRole = superAdmin ? 'super_admin' : (membership?.role ?? 'support');
     req.auth = {
       sessionId: String(session._id),
       userId: String(user._id),
       email: user.email,
       name: user.name,
       phone: user.phone || '',
-      isSuperAdmin: user.isSuperAdmin,
+      isSuperAdmin: superAdmin,
+      accountType,
+      adminPermissions,
       organizationId: String(org._id),
       organizationName: org.name,
       organizationSlug: org.slug,
       role: effectiveRole,
-      membershipId: membership ? String(membership._id) : 'super_admin',
+      membershipId: membership ? String(membership._id) : accountType,
       permissions: getPermissionsForRole(effectiveRole),
     };
 
@@ -134,8 +147,62 @@ export function requirePermission(...permissions: Permission[]) {
 
 export function requireSuperAdmin(req: Request, _res: Response, next: NextFunction): void {
   if (!req.auth) return next(Errors.unauthorized());
-  if (!req.auth.isSuperAdmin) {
+  if (req.auth.accountType !== 'super_admin') {
     return next(Errors.forbidden('Super Admin access required', 'SUPER_ADMIN_ONLY'));
   }
   next();
+}
+
+export function requireAdminAccess(req: Request, _res: Response, next: NextFunction): void {
+  if (!req.auth) return next(Errors.unauthorized());
+  if (!isPlatformStaff(req.auth.accountType)) {
+    return next(Errors.forbidden('Admin or employee access required', 'ADMIN_ACCESS_REQUIRED'));
+  }
+  next();
+}
+
+export function requireAdminOrSuperAdmin(req: Request, _res: Response, next: NextFunction): void {
+  if (!req.auth) return next(Errors.unauthorized());
+  if (req.auth.accountType !== 'super_admin' && req.auth.accountType !== 'admin') {
+    return next(Errors.forbidden('Admin or Super Admin access required', 'ADMIN_ONLY'));
+  }
+  next();
+}
+
+export function requireAdminPermission(...permissions: AdminPermission[]) {
+  return (req: Request, _res: Response, next: NextFunction): void => {
+    if (!req.auth) return next(Errors.unauthorized());
+    if (!isPlatformStaff(req.auth.accountType)) {
+      return next(Errors.forbidden('Admin or employee access required', 'ADMIN_ACCESS_REQUIRED'));
+    }
+    const allowed = permissions.every((perm) => hasAdminPermission(req.auth!, perm));
+    if (!allowed) {
+      return next(
+        Errors.forbidden(
+          `Your employee account does not have permission: ${permissions.join(', ')}`,
+          'ADMIN_PERMISSION_DENIED',
+        ),
+      );
+    }
+    next();
+  };
+}
+
+export function requireAnyAdminPermission(...permissions: AdminPermission[]) {
+  return (req: Request, _res: Response, next: NextFunction): void => {
+    if (!req.auth) return next(Errors.unauthorized());
+    if (!isPlatformStaff(req.auth.accountType)) {
+      return next(Errors.forbidden('Admin or employee access required', 'ADMIN_ACCESS_REQUIRED'));
+    }
+    const allowed = permissions.some((perm) => hasAdminPermission(req.auth!, perm));
+    if (!allowed) {
+      return next(
+        Errors.forbidden(
+          `Your employee account does not have any required permission: ${permissions.join(' or ')}`,
+          'ADMIN_PERMISSION_DENIED',
+        ),
+      );
+    }
+    next();
+  };
 }
