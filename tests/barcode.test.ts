@@ -54,7 +54,10 @@ describe('Courier Barcode Management System', () => {
     adminToken = reg.body.data.sessionToken;
     orgId = reg.body.data.activeOrganization.id;
     userId = reg.body.data.user.id;
-    await User.updateOne({ _id: userId }, { $set: { isSuperAdmin: true } });
+    await User.updateOne(
+      { _id: userId },
+      { $set: { isSuperAdmin: true, accountType: 'super_admin' } },
+    );
   });
 
   it('imports Excel barcodes, blocks in-file and DB duplicates, and rejects invalid formats', async () => {
