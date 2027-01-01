@@ -19,6 +19,7 @@ export function resolveAccountType(user: {
   accountType?: string | null;
   isSuperAdmin?: boolean;
 }): AccountType {
+  if (user.isSuperAdmin) return 'super_admin';
   if (
     user.accountType === 'super_admin' ||
     user.accountType === 'admin' ||
@@ -27,7 +28,7 @@ export function resolveAccountType(user: {
   ) {
     return user.accountType;
   }
-  return user.isSuperAdmin ? 'super_admin' : 'seller';
+  return 'seller';
 }
 
 export function isPlatformStaff(accountType: AccountType): boolean {

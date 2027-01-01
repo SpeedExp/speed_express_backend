@@ -57,4 +57,11 @@ const userSchema = new Schema<IUser>(
   },
 );
 
+userSchema.pre('save', function syncSuperAdminAccountType(next) {
+  if (this.isSuperAdmin && this.accountType !== 'super_admin') {
+    this.accountType = 'super_admin';
+  }
+  next();
+});
+
 export const User = mongoose.model<IUser>('User', userSchema);
